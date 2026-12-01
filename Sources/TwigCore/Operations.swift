@@ -502,3 +502,80 @@ public enum IgnoreRule {
         return result + rule + "\n"
     }
 }
+
+// MARK: - Worktree
+
+/// `git worktree list --porcelain -z` 的一项。
+public struct Worktree: Identifiable, Hashable, Sendable {
+    public let path: String
+    public let head: String?
+    /// 检出的分支（refs/heads/ 之后的部分），分离 HEAD 时为 nil。
+    public let branch: String?
+    /// 主工作树（列表第一项）。
+    public let isMain: Bool
+    public let isBare: Bool
+    public let isLocked: Bool
+    /// 目录已不存在，可以 prune。
+    public let isPrunable: Bool
+
+    public var id: String { path }
+    public var name: String { (path as NSString).lastPathComponent }
+}
+
+public enum WorktreeParser {
+    public static let arguments = ["worktree", "list", "--porcelain", "-z"]
+
+    public static func parse(_ data: Data) -> [Worktree] {
+        var result: [Worktree] = []
+        var fields: [String] = []
+        func flush() {
+            guard let first = fields.first, first.hasPrefix("worktree ") else { fields = []; return }
+            var head: String?, branch: String?
+            var bare = false, locked = false, prunable = false
+            for field in fields.dropFirst() {
+                if field.hasPrefix("HEAD ") { head = String(field.dropFirst(5)) }
+                else if field.hasPrefix("branch ") {
+                    let ref = String(field.dropFirst(7))
+                    branch = ref.hasPrefix("refs/heads/") ? String(ref.dropFirst("refs/heads/".count)) : ref
+                }
+                else if field == "bare" { bare = true }
+                else if field == "locked" || field.hasPrefix("locked ") { locked = true }
+                else if field == "prunable" || field.hasPrefix("prunable ") { prunable = true }
+            }
+            result.append(Worktree(path: String(first.dropFirst("worktree ".count)), head: head, branch: branch,
+                                   isMain: result.isEmpty, isBare: bare, isLocked: locked, isPrunable: prunable))
+            fields = []
+        }
+        for chunk in data.split(separator: 0, omittingEmptySubsequences: false) {
+            let field = String(decoding: chunk, as: UTF8.self)
+            if field.isEmpty { flush() } else { fields.append(field) }
+        }
+        flush()
+        return result
+    }
+
+    /// 新工作树的默认位置（与 Fork 一致）：主工作树旁的 “仓库名-worktrees” 目录下，以分支名命名（/ 换成 -）。
+    public static func defaultPath(mainWorktree: String, branch: String) -> String {
+        let parent = (mainWorktree as NSString).deletingLastPathComponent
+        let repo = (mainWorktree as NSString).lastPathComponent
+        let folder = (parent as NSString).appendingPathComponent(repo + "-worktrees")
+        return (folder as NSString).appendingPathComponent(branch.replacingOccurrences(of: "/", with: "-"))
+    }
+}
+
+extension GitCommand {
+    /// Checkout as Worktree / New Worktree：在 path 检出已有的本地分支。
+    public static func addWorktree(path: String, branch: String) -> [String] { ["worktree", "add", path, branch] }
+
+    /// 新建分支并检出到新的工作树；start 为远程分支时 track 为 true，新分支跟踪它。
+    public static func addWorktree(path: String, newBranch: String, start: String, track: Bool) -> [String] {
+        ["worktree", "add"] + (track ? ["--track"] : []) + ["-b", newBranch, path, start]
+    }
+
+    /// Delete worktree：有未提交改动时 git 拒绝，需要 force。
+    public static func removeWorktree(path: String, force: Bool) -> [String] {
+        ["worktree", "remove"] + (force ? ["--force"] : []) + [path]
+    }
+
+    public static let pruneWorktrees = ["worktree", "prune"]
+}

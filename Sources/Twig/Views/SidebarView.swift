@@ -68,6 +68,7 @@ struct SidebarView: View {
     @State private var remotesExpanded = true
     @State private var tagsExpanded = false
     @State private var stashesExpanded = true
+    @State private var worktreesExpanded = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -160,6 +161,14 @@ struct SidebarView: View {
         let filter = repo.branchFilter.trimmingCharacters(in: .whitespaces)
         return List(selection: Binding(get: { repo.sidebarSelection }, set: select)) {
             // 与 Fork 一致：分组标题是加粗的普通行，展开箭头在左侧。
+            // 与 Fork 一致：有其他工作树时，Worktrees 分组排在最前面。
+            if !repo.otherWorktrees.isEmpty {
+                DisclosureGroup(isExpanded: $worktreesExpanded) {
+                    ForEach(repo.otherWorktrees.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }) {
+                        WorktreeRow(worktree: $0).tag("wt:" + $0.path)
+                    }
+                } label: { groupTitle("Worktrees") }
+            }
             if filter.isEmpty {
                 DisclosureGroup(isExpanded: $branchesExpanded) {
                     ForEach(BranchTree.local(repo.branches)) { BranchNodeView(node: $0, repo: repo) }
@@ -203,6 +212,15 @@ struct SidebarView: View {
                 BranchMenu(repo: repo, ref: ref)
             } else if let tag = tag(ids.first) {
                 TagMenu(repo: repo, tag: tag)
+            } else if let worktree = worktree(ids.first) {
+                Button("Open '\(worktree.name)'") { repo.openWorktree(worktree) }.disabled(worktree.isPrunable)
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: worktree.path)]) }
+                    .disabled(worktree.isPrunable)
+                Divider()
+                Button("Delete '\(worktree.name)'…") { Task { await repo.deleteWorktree(worktree) } }
+                    .disabled(repo.isBusy || worktree.isMain || worktree.isLocked)
+                Divider()
+                Button("Copy Path") { repo.copyPath(worktree) }
             } else if let stash = stash(ids.first) {
                 Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
                 Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
@@ -213,6 +231,8 @@ struct SidebarView: View {
                 Task { await repo.checkout(ref) }
             } else if let stash = stash(ids.first) {
                 repo.sheet = .applyStash(stash)
+            } else if let worktree = worktree(ids.first), !worktree.isPrunable {
+                repo.openWorktree(worktree)
             }
         }
     }
@@ -229,6 +249,11 @@ struct SidebarView: View {
     private func tag(_ id: String?) -> TagRef? {
         guard let id else { return nil }
         return repo.tags.first { $0.id == id }
+    }
+
+    private func worktree(_ id: String?) -> Worktree? {
+        guard let id, id.hasPrefix("wt:") else { return nil }
+        return repo.otherWorktrees.first { $0.path == id.dropFirst(3) }
     }
 
     private func stash(_ id: String?) -> StashEntry? {
@@ -257,9 +282,13 @@ struct BranchMenu: View {
             if let current {
                 Button("Pull into '\(current)'…") { repo.sheet = .pullFrom(ref) }.disabled(busy || repo.isMerging)
             }
-        } else {
-            Button("Checkout…") { Task { await repo.checkout(ref) } }.disabled(ref.isHead || busy)
+        } else if !ref.isHead {
+            Button("Checkout…") { Task { await repo.checkout(ref) } }.disabled(busy || repo.worktree(checkingOut: ref.name) != nil)
+            Button("Checkout as Worktree…") { repo.sheet = .newWorktree(ref) }
+                .disabled(busy || !repo.hasHEAD || repo.worktree(checkingOut: ref.name) != nil)
             Divider()
+        }
+        if !ref.isRemote {
             if let upstream = repo.upstreamRemote(of: ref) {
                 Button("Fast-Forward to '\(upstream.name)'") { Task { await repo.fastForward(ref) } }
                     .disabled(busy || ref.behind == 0 || ref.ahead > 0)
@@ -360,6 +389,25 @@ private struct TagRow: View {
         .frame(height: 16)
         .foregroundStyle(.primary)
         .help(tag.annotated && !tag.subject.isEmpty ? "\(tag.name)\n\(tag.subject)" : tag.name)
+    }
+}
+
+private struct WorktreeRow: View {
+    let worktree: Worktree
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 18)
+            Text(worktree.name).lineLimit(1).truncationMode(.tail)
+                .foregroundStyle(worktree.isPrunable ? .secondary : .primary)
+            Spacer(minLength: 0)
+            if worktree.isLocked { Image(systemName: "lock").font(.system(size: 10)).foregroundStyle(.secondary) }
+            if worktree.isPrunable {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Worktree folder is missing")
+            }
+        }
+        .frame(height: 16)
+        .help(worktree.path + (worktree.branch.map { "\n" + $0 } ?? "\ndetached HEAD"))
     }
 }
 

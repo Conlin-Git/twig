@@ -538,6 +538,93 @@ final class OperationsTests: XCTestCase {
         XCTAssertTrue(diff.contains("+staged"))
     }
 
+    // MARK: - Worktree
+
+    func testWorktrees() async throws {
+        let repo = try await makeRepo()
+        let first = try await commit("a.txt", "1\n", "one", repo)
+        try await git(["branch", "feature"], repo)
+        let parent = try makeDirectory()
+
+        // 检出已有分支。
+        let featurePath = parent.appendingPathComponent("repo-feature").path
+        try await git(GitCommand.addWorktree(path: featurePath, branch: "feature"), repo)
+        // 新建分支（从提交开始）。
+        // 默认位置在 “仓库名-worktrees/” 下，git 会创建中间目录。
+        let newPath = WorktreeParser.defaultPath(mainWorktree: repo.path, branch: "topic/new")
+        directories.append(URL(fileURLWithPath: newPath).deletingLastPathComponent())
+        try await git(GitCommand.addWorktree(path: newPath, newBranch: "topic/new", start: first, track: false), repo)
+        let newBranch = try await git(["-C", newPath, "branch", "--show-current"], repo)
+        XCTAssertEqual(newBranch, "topic/new")
+
+        var list = WorktreeParser.parse(try await Git.run(WorktreeParser.arguments, in: repo).data)
+        XCTAssertEqual(list.count, 3)
+        XCTAssertTrue(list[0].isMain)
+        XCTAssertEqual(list[0].branch, "main")
+        XCTAssertEqual(list[1].branch, "feature")
+        XCTAssertEqual(list[1].head, first)
+        XCTAssertEqual(list[2].branch, "topic/new")
+        XCTAssertEqual(URL(fileURLWithPath: list[1].path).resolvingSymlinksInPath().path,
+                       URL(fileURLWithPath: featurePath).resolvingSymlinksInPath().path)
+        XCTAssertEqual(list[1].name, "repo-feature")
+
+        // 已在别处检出的分支不能再检出。
+        do {
+            try await git(GitCommand.addWorktree(path: parent.appendingPathComponent("dup").path, branch: "feature"), repo)
+            XCTFail("a branch checked out in another worktree must be refused")
+        } catch is GitError {}
+
+        // 有改动时 remove 失败，--force 才能删除。
+        try write("dirty\n", "a.txt", URL(fileURLWithPath: featurePath))
+        do {
+            try await git(GitCommand.removeWorktree(path: featurePath, force: false), repo)
+            XCTFail("dirty worktree must not be removed without force")
+        } catch is GitError {}
+        try await git(GitCommand.removeWorktree(path: featurePath, force: true), repo)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: featurePath))
+        try await git(GitCommand.removeWorktree(path: newPath, force: false), repo)
+
+        // 目录被手动删掉的工作树标为 prunable，prune 后从列表消失。
+        let gonePath = parent.appendingPathComponent("repo-gone").path
+        try await git(GitCommand.addWorktree(path: gonePath, branch: "feature"), repo)
+        try FileManager.default.removeItem(atPath: gonePath)
+        list = WorktreeParser.parse(try await Git.run(WorktreeParser.arguments, in: repo).data)
+        XCTAssertEqual(list.last?.isPrunable, true)
+        try await git(GitCommand.pruneWorktrees, repo)
+        list = WorktreeParser.parse(try await Git.run(WorktreeParser.arguments, in: repo).data)
+        XCTAssertEqual(list.map(\.branch), ["main"])
+        // 分支本身保留。
+        let branches = try await git(["branch", "--format=%(refname:short)"], repo)
+        XCTAssertEqual(branches, "feature\nmain\ntopic/new")
+    }
+
+    func testWorktreeFromRemoteBranchTracks() async throws {
+        let bare = try makeDirectory()
+        try await git(["init", "-q", "--bare", "-b", "main"], bare)
+        let repo = try await makeRepo()
+        try await commit("a.txt", "1\n", "one", repo)
+        try await git(["remote", "add", "origin", bare.path], repo)
+        try await git(["push", "-q", "origin", "main:refs/heads/feature/remote"], repo)
+        try await git(["fetch", "-q", "origin"], repo)
+        let path = try makeDirectory().appendingPathComponent("wt").path
+        try await git(GitCommand.addWorktree(path: path, newBranch: "feature/remote", start: "origin/feature/remote", track: true), repo)
+        let upstream = try await git(["for-each-ref", "--format=%(upstream:short)", "refs/heads/feature/remote"], repo)
+        XCTAssertEqual(upstream, "origin/feature/remote")
+    }
+
+    func testWorktreeParserAndDefaultPath() {
+        let raw = "worktree /r/app\0HEAD aaa\0branch refs/heads/main\0\0worktree /r/app-x\0HEAD bbb\0detached\0locked\0\0"
+            + "worktree /r/gone\0HEAD ccc\0branch refs/heads/f/y\0prunable gitdir file points to non-existent location\0\0"
+        let list = WorktreeParser.parse(Data(raw.utf8))
+        XCTAssertEqual(list.map(\.path), ["/r/app", "/r/app-x", "/r/gone"])
+        XCTAssertEqual(list.map(\.isMain), [true, false, false])
+        XCTAssertNil(list[1].branch)
+        XCTAssertTrue(list[1].isLocked)
+        XCTAssertTrue(list[2].isPrunable)
+        XCTAssertEqual(list[2].branch, "f/y")
+        XCTAssertEqual(WorktreeParser.defaultPath(mainWorktree: "/r/app", branch: "feature/x"), "/r/app-worktrees/feature-x")
+    }
+
     // MARK: - 纯函数
 
     func testRefNameValidation() {

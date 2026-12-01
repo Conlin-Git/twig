@@ -217,6 +217,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     @objc func newBranch(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newBranch(target) } }
     @objc func newTag(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newTag(target) } }
     @objc func applyPatch(_ sender: Any?) { selected?.applyPatch() }
+    @objc func newWorktree(_ sender: Any?) { selected?.sheet = .newWorktree(nil) }
     @objc func revealInFinder(_ sender: Any?) {
         if let repo = selected { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
     }
@@ -236,7 +237,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
             guard let repo = selected else { return false }
             return !repo.isBusy && !repo.isMerging && !repo.status.all.isEmpty
         }
-        if [#selector(newBranch(_:)), #selector(newTag(_:))].contains(action) {
+        if [#selector(newBranch(_:)), #selector(newTag(_:)), #selector(newWorktree(_:))].contains(action) {
             guard let repo = selected else { return false }
             return !repo.isBusy && repo.headTarget != nil
         }

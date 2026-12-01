@@ -51,6 +51,7 @@ enum MainMenu {
         repository.addItem(.separator())
         item(repository, "New Branch…", #selector(WorkspaceWindowController.newBranch(_:)), "b", [.command, .shift])
         item(repository, "New Tag…", #selector(WorkspaceWindowController.newTag(_:)), "t", [.command, .shift])
+        item(repository, "New Worktree…", #selector(WorkspaceWindowController.newWorktree(_:)), "")
         repository.addItem(.separator())
         item(repository, "Apply Patch…", #selector(WorkspaceWindowController.applyPatch(_:)), "")
         repository.addItem(.separator())

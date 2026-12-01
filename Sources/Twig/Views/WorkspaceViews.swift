@@ -84,6 +84,7 @@ struct RepositoryContentView: View {
             case .renameStash(let stash): RenameStashSheet(repo: repo, stash: stash)
             case .remote(let name): RemoteSheet(repo: repo, original: name)
             case .ignore(let pattern): IgnoreSheet(repo: repo, initial: pattern)
+            case .newWorktree(let ref): NewWorktreeSheet(repo: repo, ref: ref)
             }
         }
         .sheet(item: $repo.failure) { failure in

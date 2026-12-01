@@ -464,3 +464,90 @@ extension RepositoryModel {
         return await Task.detached { DiffParser.parse(output.text) }.value
     }
 }
+
+// MARK: - Worktree
+
+extension RepositoryModel {
+    private static func canonical(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// 侧边栏 Worktrees 列出的工作树：除当前打开的这个以外的全部（与 Fork 一致），不含裸仓库。
+    var otherWorktrees: [Worktree] {
+        let current = Self.canonical(directory.path)
+        return worktrees.filter { !$0.isBare && Self.canonical($0.path) != current }
+    }
+
+    var mainWorktreePath: String { worktrees.first?.path ?? directory.path }
+
+    /// 分支已在其他工作树检出时返回那个工作树（git 不允许同一分支检出两次）。
+    func worktree(checkingOut branch: String) -> Worktree? {
+        otherWorktrees.first { $0.branch == branch }
+    }
+
+    func defaultWorktreePath(for branch: String) -> String {
+        WorktreeParser.defaultPath(mainWorktree: mainWorktreePath, branch: branch)
+    }
+
+    /// 新建工作树：existing 为已有本地分支；否则新建 newBranch（从 start 开始，start 为远程分支时跟踪它）。
+    func addWorktree(path: String, existing: String?, newBranch: String?, start: String, track: Bool) async {
+        await perform("Creating worktree…") {
+            if let existing {
+                try await Git.run(GitCommand.addWorktree(path: path, branch: existing), in: directory)
+            } else if let newBranch {
+                try await Git.run(GitCommand.addWorktree(path: path, newBranch: newBranch, start: start, track: track), in: directory)
+            }
+        }
+    }
+
+    /// Open 'name'：在当前窗口新开一个标签。
+    func openWorktree(_ worktree: Worktree) {
+        let window = WorkspaceWindowController.all.first { $0.workspace.repositories.contains { $0 === self } }
+        AppDelegate.shared.open(OpenRequest(paths: [worktree.path], placement: .currentWindow), into: window)
+    }
+
+    func copyPath(_ worktree: Worktree) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(worktree.path, forType: .string)
+    }
+
+    /// Delete worktree：确认后 `git worktree remove`；有未提交改动时再次确认后强制删除。打开着的同一工作树标签会关闭。
+    func deleteWorktree(_ worktree: Worktree) async {
+        guard confirmWorktree("Delete worktree '\(worktree.name)'", "Do you want to delete worktree '\(worktree.path)'?", "Delete")
+        else { return }
+        var dirty = false
+        await perform("Deleting worktree…") {
+            do {
+                try await Git.run(GitCommand.removeWorktree(path: worktree.path, force: false), in: directory)
+            } catch let error as GitError where error.output.contains("modified or untracked files") || error.output.contains("--force") {
+                dirty = true
+            }
+        }
+        if dirty {
+            guard confirmWorktree("Worktree '\(worktree.name)' contains modified or untracked files.",
+                                  "Deleting it will lose these changes.", "Delete anyway") else { return }
+            await perform("Deleting worktree…") {
+                try await Git.run(GitCommand.removeWorktree(path: worktree.path, force: true), in: directory)
+            }
+        }
+        if !FileManager.default.fileExists(atPath: worktree.path) {
+            let path = Self.canonical(worktree.path)
+            for controller in WorkspaceWindowController.all {
+                for repo in controller.workspace.repositories where Self.canonical(repo.directory.path) == path {
+                    controller.workspace.close(repo.id)
+                }
+                if controller.workspace.repositories.isEmpty { controller.window?.performClose(nil) }
+            }
+        }
+    }
+
+    private func confirmWorktree(_ title: String, _ message: String, _ action: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}
