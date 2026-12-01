@@ -376,7 +376,7 @@ struct CommitDetailView: View {
             HSplitView {
                 List(selection: $repo.selectedCommitFileID) {
                     ForEach(detail.rows) { row in
-                        FileTreeRowView(row: row).tag(row.id)
+                        FileTreeRowView(row: row, collapsed: isCollapsed(row)) { toggle(row) }.tag(row.id)
                             .listRowSeparator(.hidden)
                     }
                 }
@@ -391,6 +391,15 @@ struct CommitDetailView: View {
                 .frame(minWidth: 320, maxWidth: .infinity)
             }
         }
+    }
+
+    private func isCollapsed(_ row: FileTreeRow) -> Bool {
+        if case .folder(let path) = row.kind { return repo.collapsedCommitFolders.contains(path) }
+        return false
+    }
+
+    private func toggle(_ row: FileTreeRow) {
+        if case .folder(let path) = row.kind { repo.toggleCommitFolder(path) }
     }
 }
 

@@ -105,7 +105,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let message: String
         let committer: String
         let files: [FileChange]
-        let rows: [FileTreeRow]
+        var rows: [FileTreeRow]
     }
 
     let id = UUID()
@@ -141,6 +141,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var graphWidth = 1
     @Published var selectedCommitSHA: String? { didSet { if oldValue != selectedCommitSHA { reloadCommitDetail() } } }
     @Published private(set) var commitDetail: CommitDetail?
+    /// 提交详情文件树中收起的文件夹；切换到其他提交时重置。
+    private(set) var collapsedCommitFolders: Set<String> = []
     @Published var selectedCommitFileID: String? { didSet { if oldValue != selectedCommitFileID { reloadCommitFileDiff() } } }
     @Published private(set) var commitFileDiff: [DiffLine] = []
     @Published var scrollTarget: String?
@@ -489,6 +491,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
         detailTask?.cancel()
         guard let commit = selectedCommit else { commitDetail = nil; selectedCommitFileID = nil; return }
         let dir = directory
+        if commit.sha != commitDetail?.commit.sha { collapsedCommitFolders = [] }
+        let collapsed = collapsedCommitFolders
         detailTask = Task {
             async let files = try? Git.run(["show", "--format=", "--name-status", "-z", "-M", "--diff-merges=first-parent", commit.sha],
                                            in: dir, readOnly: true)
@@ -496,7 +500,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
             let filesData = (await files)?.data
             let (parsedFiles, rows) = await Task.detached(priority: .userInitiated) { () -> ([FileChange], [FileTreeRow]) in
                 let parsed = filesData.map { NameStatusParser.parse($0) } ?? []
-                return (parsed, FileTree.rows(for: parsed))
+                return (parsed, FileTree.rows(for: parsed, collapsed: collapsed))
             }.value
             let fields = (await body)?.text.components(separatedBy: "\u{1f}") ?? []
             guard !Task.isCancelled else { return }
@@ -509,6 +513,13 @@ final class RepositoryModel: ObservableObject, Identifiable {
             selectedCommitFileID = keep?.id ?? parsedFiles.first?.id
             if keep != nil { reloadCommitFileDiff() }
         }
+    }
+
+    /// 点击提交详情文件树中的文件夹：展开 / 收起。
+    func toggleCommitFolder(_ path: String) {
+        if collapsedCommitFolders.contains(path) { collapsedCommitFolders.remove(path) } else { collapsedCommitFolders.insert(path) }
+        guard let detail = commitDetail else { return }
+        commitDetail?.rows = FileTree.rows(for: detail.files, collapsed: collapsedCommitFolders)
     }
 
     private func reloadCommitFileDiff() {
