@@ -93,6 +93,26 @@ final class TwigCoreTests: XCTestCase {
         XCTAssertEqual(rows[3].after, [])
     }
 
+    func testMergeCollapse() {
+        func commit(_ sha: String, _ parents: [String]) -> Commit {
+            Commit(sha: sha, parents: parents, author: "", email: "", date: Date(), refs: [], subject: sha)
+        }
+        // m2 合并 x（x2 ← x1 ← base），m1 合并 y（y1 ← base，但 y1 还被分支 tip t 引用）
+        let commits = [
+            commit("m2", ["m1", "x2"]), commit("t", ["y1"]), commit("x2", ["x1"]), commit("m1", ["base", "y1"]),
+            commit("x1", ["base"]), commit("y1", ["base"]), commit("base", []),
+        ]
+        let hidden = MergeCollapse.hiddenCommits(in: commits, collapsed: ["m2"])
+        XCTAssertEqual(hidden, ["x2", "x1"])
+        // y1 还有可见的子提交 t，折叠 m1 也不能隐藏它
+        XCTAssertEqual(MergeCollapse.hiddenCommits(in: commits, collapsed: ["m1"]), [])
+        XCTAssertEqual(MergeCollapse.hiddenCommits(in: commits, collapsed: ["m2"], protected: ["x2"]), [])
+        let visible = MergeCollapse.visible(commits, hiding: hidden)
+        XCTAssertEqual(visible.map(\.sha), ["m2", "t", "m1", "y1", "base"])
+        XCTAssertEqual(visible.first?.parents, ["m1"])
+        XCTAssertEqual(CommitGraph.layout(visible).rows.first?.after, ["m1"])
+    }
+
     func testFileTree() {
         let files = [
             FileChange(path: "src/components/a.vue", kind: .modified, staged: false),

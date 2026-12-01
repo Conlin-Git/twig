@@ -22,6 +22,11 @@ enum Snapshot {
             filter = arguments[filterIndex + 1]
             arguments.removeSubrange(filterIndex...(filterIndex + 1))
         }
+        var collapse: String?
+        if let collapseIndex = arguments.firstIndex(of: "--collapse"), collapseIndex + 1 < arguments.count {
+            collapse = arguments[collapseIndex + 1]
+            arguments.removeSubrange(collapseIndex...(collapseIndex + 1))
+        }
         AppDelegate.shared.quiet = true
         let targets = arguments.filter { !$0.hasPrefix("-") }
         let urls = targets.compactMap { $0.contains("://") ? URL(string: $0) : nil }
@@ -36,6 +41,10 @@ enum Snapshot {
             for controller in WorkspaceWindowController.all {
                 guard let repo = controller.workspace.selected else { continue }
                 if commits { repo.section = .commits }
+                if let collapse {
+                    print("  collapse target '\(collapse)': commits=\(repo.commits.count) merges=\(repo.commits.filter { $0.parents.count > 1 }.map(\.subject))")
+                    for commit in repo.commits where commit.parents.count > 1 && commit.subject.contains(collapse) { repo.toggleCollapse(commit) }
+                }
                 if let filter, let ref = repo.branches.first(where: { $0.name == filter }) {
                     repo.toggleFilter(ref)
                     repo.sidebarSelection = ref.fullName
@@ -50,6 +59,9 @@ enum Snapshot {
             for (number, controller) in WorkspaceWindowController.all.enumerated() {
                 let tabs = controller.workspace.repositories.map { "\($0.info.title) [\($0.headBranch ?? "-")] \($0.directory.path)" }
                 print("window \(number + 1): \(tabs.count) tab(s)")
+                if let repo = controller.workspace.selected, !repo.collapsedMerges.isEmpty {
+                    print("  collapsed: \(repo.collapsedMerges.count) visible commits=\(repo.commits.count)")
+                }
                 if let repo = controller.workspace.selected, !repo.filteredRefs.isEmpty {
                     print("  filtered by: \(repo.filterLabels) commits=\(repo.commits.count) selected=\(repo.selectedCommit?.subject ?? "-")")
                 }

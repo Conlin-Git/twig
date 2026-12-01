@@ -49,6 +49,50 @@ public enum CommitGraph {
     }
 }
 
+// MARK: - 合并折叠
+
+public enum MergeCollapse {
+    /// 折叠合并提交时要隐藏的提交：只经由该合并的非首个父提交才能到达、且所有子提交都已隐藏（或就是该合并）的提交。
+    /// `commits` 须为 `git log --date-order` 顺序（子提交总在父提交之前）；`protected` 中的提交（如 HEAD）不隐藏。
+    public static func hiddenCommits(in commits: [Commit], collapsed: Set<String>, protected: Set<String> = []) -> Set<String> {
+        guard !collapsed.isEmpty else { return [] }
+        var parents: [String: [String]] = [:]
+        var children: [String: [String]] = [:]
+        for commit in commits {
+            parents[commit.sha] = commit.parents
+            for parent in commit.parents { children[parent, default: []].append(commit.sha) }
+        }
+        func ancestors(_ start: [String]) -> Set<String> {
+            var seen = Set<String>()
+            var stack = start.filter { parents[$0] != nil }
+            while let sha = stack.popLast() {
+                guard seen.insert(sha).inserted else { continue }
+                stack += (parents[sha] ?? []).filter { parents[$0] != nil && !seen.contains($0) }
+            }
+            return seen
+        }
+        var hidden = Set<String>()
+        for merge in commits where collapsed.contains(merge.sha) && merge.parents.count > 1 && !hidden.contains(merge.sha) {
+            let candidates = ancestors(Array(merge.parents.dropFirst())).subtracting(ancestors([merge.parents[0]]))
+            for commit in commits where candidates.contains(commit.sha) && !protected.contains(commit.sha) {
+                let kids = children[commit.sha] ?? []
+                if kids.allSatisfy({ $0 == merge.sha || hidden.contains($0) }) { hidden.insert(commit.sha) }
+            }
+        }
+        return hidden
+    }
+
+    /// 去掉隐藏提交后的列表；指向隐藏提交的父提交从图中断开，折叠的合并因此不再画出被合并分支的线。
+    public static func visible(_ commits: [Commit], hiding hidden: Set<String>) -> [Commit] {
+        guard !hidden.isEmpty else { return commits }
+        return commits.filter { !hidden.contains($0.sha) }.map { commit in
+            guard commit.parents.contains(where: hidden.contains) else { return commit }
+            return Commit(sha: commit.sha, parents: commit.parents.filter { !hidden.contains($0) }, author: commit.author,
+                          email: commit.email, date: commit.date, refs: commit.refs, subject: commit.subject)
+        }
+    }
+}
+
 // MARK: - 文件树
 
 public struct FileTreeRow: Identifiable, Hashable, Sendable {

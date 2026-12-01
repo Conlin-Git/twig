@@ -44,7 +44,7 @@ private struct FilterBar: View {
 }
 
 private let rowHeight: CGFloat = 24
-private let laneWidth: CGFloat = 14
+private let laneWidth: CGFloat = 12
 
 struct CommitListView: View {
     @ObservedObject var repo: RepositoryModel
@@ -52,7 +52,7 @@ struct CommitListView: View {
 
     var body: some View {
         let graphColumns = min(repo.graphWidth, 24)
-        let graphWidth = CGFloat(graphColumns) * laneWidth + 6
+        let graphWidth = CGFloat(graphColumns) * laneWidth + 12
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
@@ -61,7 +61,9 @@ struct CommitListView: View {
                                   row: index < repo.graph.count ? repo.graph[index] : nil,
                                   graphWidth: graphWidth,
                                   maxColumns: graphColumns,
-                                  selected: commit.sha == repo.selectedCommitSHA)
+                                  selected: commit.sha == repo.selectedCommitSHA,
+                                  collapsed: repo.isCollapsed(commit),
+                                  onToggleCollapse: { repo.toggleCollapse(commit) })
                             .id(commit.sha)
                             .onTapGesture {
                                 repo.selectedCommitSHA = commit.sha
@@ -103,18 +105,31 @@ private struct CommitRow: View {
     let graphWidth: CGFloat
     let maxColumns: Int
     let selected: Bool
+    let collapsed: Bool
+    let onToggleCollapse: () -> Void
+
+    private var isMerge: Bool { commit.parents.count > 1 }
 
     var body: some View {
         HStack(spacing: 0) {
-            GraphCell(row: row, maxColumns: maxColumns)
+            GraphCell(row: row, maxColumns: maxColumns, isMerge: isMerge, collapsed: collapsed)
                 .frame(width: graphWidth, height: rowHeight)
+                .overlay(alignment: .topLeading) {
+                    // 合并节点可点击：折叠 / 展开该合并带入的分支（与 Fork 一致）。
+                    if isMerge, let row {
+                        Button(action: onToggleCollapse) { Color.clear.frame(width: 18, height: 18).contentShape(Circle()) }
+                            .buttonStyle(.plain)
+                            .offset(x: GraphCell.x(row.column, maxColumns) - 9, y: rowHeight / 2 - 9)
+                            .help(collapsed ? "Expand merged branch" : "Collapse merged branch")
+                    }
+                }
             HStack(spacing: 4) {
                 ForEach(commit.refs, id: \.self) { label in
                     RefBadge(label: label, color: Palette.lane(row?.column ?? 0))
                 }
                 Text(commit.subject)
                     .lineLimit(1)
-                    .foregroundStyle(commit.parents.count > 1 ? .secondary : .primary)
+                    .foregroundStyle(isMerge ? .secondary : .primary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .clipped()
@@ -140,18 +155,27 @@ private struct CommitRow: View {
     }
 }
 
-/// 绘制一行提交图：上半段把进入的泳道连到节点，下半段把节点连到父提交所在泳道。
+/// 绘制一行提交图（Fork 风格）：细线；普通提交为实心圆点；合并提交为空心圆，内含折叠（›）/ 展开（⌄）箭头。
 private struct GraphCell: View {
     let row: GraphRow?
     let maxColumns: Int
+    let isMerge: Bool
+    let collapsed: Bool
+
+    static let lineWidth: CGFloat = 1.2
+
+    static func x(_ column: Int, _ maxColumns: Int) -> CGFloat {
+        CGFloat(min(column, maxColumns - 1)) * laneWidth + laneWidth / 2 + 4
+    }
 
     var body: some View {
         Canvas { context, size in
             guard let row else { return }
             let mid = size.height / 2
-            func x(_ column: Int) -> CGFloat { CGFloat(min(column, maxColumns - 1)) * laneWidth + laneWidth / 2 + 3 }
+            func x(_ column: Int) -> CGFloat { Self.x(column, maxColumns) }
             func stroke(_ path: Path, _ column: Int) {
-                context.stroke(path, with: .color(Palette.lane(column)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                context.stroke(path, with: .color(Palette.lane(column)),
+                               style: StrokeStyle(lineWidth: Self.lineWidth, lineCap: .round, lineJoin: .round))
             }
             for (index, value) in row.before.enumerated() {
                 guard let value else { continue }
@@ -159,11 +183,10 @@ private struct GraphCell: View {
                 path.move(to: CGPoint(x: x(index), y: 0))
                 if value == row.sha {
                     path.addQuadCurve(to: CGPoint(x: x(row.column), y: mid), control: CGPoint(x: x(index), y: mid))
-                    stroke(path, index)
                 } else {
                     path.addLine(to: CGPoint(x: x(index), y: mid))
-                    stroke(path, index)
                 }
+                stroke(path, index)
             }
             for (index, value) in row.after.enumerated() {
                 guard let value else { continue }
@@ -181,13 +204,27 @@ private struct GraphCell: View {
                 }
             }
             let center = CGPoint(x: x(row.column), y: mid)
-            let radius: CGFloat = row.isMerge ? 5.5 : 4.5
-            let circle = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
-            context.fill(circle, with: .color(Color(nsColor: .textBackgroundColor)))
-            context.stroke(circle, with: .color(Palette.lane(row.column)), lineWidth: 2)
-            if !row.isMerge {
-                let dot = Path(ellipseIn: CGRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4))
-                context.fill(dot, with: .color(Palette.lane(row.column)))
+            let color = Palette.lane(row.column)
+            if isMerge {
+                let radius: CGFloat = 6.5
+                let circle = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+                context.fill(circle, with: .color(Color(nsColor: .textBackgroundColor)))
+                context.stroke(circle, with: .color(color), lineWidth: Self.lineWidth + 0.2)
+                var chevron = Path()
+                if collapsed {
+                    chevron.move(to: CGPoint(x: center.x - 1.2, y: center.y - 3))
+                    chevron.addLine(to: CGPoint(x: center.x + 1.8, y: center.y))
+                    chevron.addLine(to: CGPoint(x: center.x - 1.2, y: center.y + 3))
+                } else {
+                    chevron.move(to: CGPoint(x: center.x - 3, y: center.y - 1.2))
+                    chevron.addLine(to: CGPoint(x: center.x, y: center.y + 1.8))
+                    chevron.addLine(to: CGPoint(x: center.x + 3, y: center.y - 1.2))
+                }
+                context.stroke(chevron, with: .color(color), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+            } else {
+                let radius: CGFloat = 3.5
+                context.fill(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
+                             with: .color(color))
             }
         }
     }
@@ -253,6 +290,7 @@ struct CommitDetailView: View {
                 List(selection: $repo.selectedCommitFileID) {
                     ForEach(FileTree.rows(for: detail.files)) { row in
                         FileTreeRowView(row: row).tag(row.id)
+                            .listRowSeparator(.hidden)
                     }
                 }
                 .listStyle(.plain)
