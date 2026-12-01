@@ -7,11 +7,39 @@ struct CommitsView: View {
 
     var body: some View {
         VSplitView {
-            CommitListView(repo: repo)
-                .frame(minHeight: 140, idealHeight: 330)
+            VStack(spacing: 0) {
+                if !repo.filteredRefs.isEmpty {
+                    FilterBar(repo: repo)
+                    Divider()
+                }
+                CommitListView(repo: repo)
+            }
+            .frame(minHeight: 140, idealHeight: 330)
             CommitDetailView(repo: repo)
                 .frame(minHeight: 200, idealHeight: 420)
         }
+    }
+}
+
+/// 提交列表上方的过滤说明：Filtered by: 'a', 'b'    Clear filter
+private struct FilterBar: View {
+    @ObservedObject var repo: RepositoryModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Filtered by: " + repo.filterLabels.map { "'\($0)'" }.joined(separator: ", "))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(repo.filterLabels.joined(separator: "\n"))
+            Spacer(minLength: 8)
+            Button("Clear filter") { repo.clearFilter() }
+                .buttonStyle(.link)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
     }
 }
 

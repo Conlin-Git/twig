@@ -65,6 +65,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published var failure: Failure?
     @Published var sheet: Sheet?
     @Published var branchFilter = ""
+    /// 提交列表的分支过滤（完整引用名，按加入顺序）；为空时显示全部提交。
+    @Published private(set) var filteredRefs: [String] = []
     @Published var expandedNodes: Set<String> = []
     @Published var sidebarSelection: String?
 
@@ -132,6 +134,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
             if kept != selectedChangeIDs { selectedChangeIDs = kept } else { reloadChangeDiff() }
         }
         if branches != newBranches { branches = newBranches }
+        let existing = Set(newBranches.map(\.fullName))
+        if filteredRefs.contains(where: { !existing.contains($0) }) { filteredRefs.removeAll { !existing.contains($0) } }
         if remotes != newRemotes { remotes = newRemotes }
         headBranch = (head?.isEmpty ?? true) ? nil : head
         headSHA = (sha?.isEmpty ?? true) ? nil : sha
@@ -141,7 +145,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
             expandedNodes.formUnion(newRemotes.prefix(1).map { "R:" + $0 })
         }
 
-        let signature = ([headSHA ?? "-"] + newBranches.map { $0.fullName + $0.sha }).joined(separator: ",")
+        let signature = ([headSHA ?? "-"] + filteredRefs + newBranches.map { $0.fullName + $0.sha }).joined(separator: ",")
         if signature != refsSignature || commits.isEmpty {
             refsSignature = signature
             await loadCommits()
@@ -149,8 +153,13 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     private func loadCommits() async {
-        var arguments = ["log", "--date-order", "-n", "3000", "-z", "--format=" + LogParser.format, "--branches", "--remotes", "--tags"]
-        if hasHEAD { arguments.append("HEAD") }
+        var arguments = ["log", "--date-order", "-n", "3000", "-z", "--format=" + LogParser.format]
+        if filteredRefs.isEmpty {
+            arguments += ["--branches", "--remotes", "--tags"]
+            if hasHEAD { arguments.append("HEAD") }
+        } else {
+            arguments += filteredRefs
+        }
         let remoteSet = Set(remotes)
         guard let output = try? await Git.run(arguments + ["--"], in: directory, readOnly: true) else {
             commits = []; graph = []
@@ -240,6 +249,56 @@ final class RepositoryModel: ObservableObject, Identifiable {
             let lines = await Task.detached { DiffParser.parse(text) }.value
             guard !Task.isCancelled else { return }
             commitFileDiff = lines
+        }
+    }
+
+    // MARK: - 分支过滤
+
+    func isFiltered(_ ref: BranchRef) -> Bool { filteredRefs.contains(ref.fullName) }
+
+    /// 过滤标签，如 'feature/x'、'origin/feature/x'。
+    var filterLabels: [String] {
+        filteredRefs.compactMap { name in branches.first { $0.fullName == name }?.name }
+    }
+
+    /// 点击分支的过滤图标：加入或移出过滤；本地分支同时带上它的上游远程分支（与 Fork 一致）。
+    func toggleFilter(_ ref: BranchRef) {
+        if isFiltered(ref) {
+            var removed: Set<String> = [ref.fullName]
+            if let upstream = upstreamRef(of: ref) { removed.insert(upstream.fullName) }
+            filteredRefs.removeAll { removed.contains($0) }
+        } else {
+            filteredRefs.append(ref.fullName)
+            if let upstream = upstreamRef(of: ref), !filteredRefs.contains(upstream.fullName) {
+                filteredRefs.append(upstream.fullName)
+            }
+            section = .commits
+            selectedCommitSHA = ref.sha
+        }
+        reloadCommitsForFilter(scrollTo: isFiltered(ref) ? ref.sha : nil)
+    }
+
+    func clearFilter() {
+        guard !filteredRefs.isEmpty else { return }
+        filteredRefs = []
+        reloadCommitsForFilter(scrollTo: selectedCommitSHA)
+    }
+
+    private func upstreamRef(of ref: BranchRef) -> BranchRef? {
+        guard !ref.isRemote, !ref.upstreamGone, let upstream = ref.upstream else { return nil }
+        return branches.first { $0.isRemote && $0.name == upstream }
+    }
+
+    private func reloadCommitsForFilter(scrollTo sha: String?) {
+        refsSignature = ""
+        Task {
+            await loadCommits()
+            if let sha, commits.contains(where: { $0.sha == sha }) {
+                selectedCommitSHA = sha
+                scrollTarget = sha
+            } else {
+                scrollTarget = selectedCommitSHA
+            }
         }
     }
 

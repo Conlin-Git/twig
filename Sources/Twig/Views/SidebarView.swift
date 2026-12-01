@@ -110,10 +110,10 @@ struct SidebarView: View {
             } else {
                 let matches = repo.branches.filter { $0.name.localizedCaseInsensitiveContains(filter) }
                 Section("Branches") {
-                    ForEach(matches.filter { !$0.isRemote }) { BranchRow(ref: $0, title: $0.name).tag($0.fullName) }
+                    ForEach(matches.filter { !$0.isRemote }) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
                 }
                 Section("Remotes") {
-                    ForEach(matches.filter(\.isRemote)) { BranchRow(ref: $0, title: $0.name).tag($0.fullName) }
+                    ForEach(matches.filter(\.isRemote)) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
                 }
             }
         }
@@ -167,7 +167,7 @@ private struct BranchNodeView: View {
                     .lineLimit(1)
             }
         } else if let ref = node.ref {
-            BranchRow(ref: ref, title: node.name).tag(ref.fullName)
+            BranchRow(ref: ref, title: node.name, repo: repo).tag(ref.fullName)
         }
     }
 }
@@ -175,8 +175,11 @@ private struct BranchNodeView: View {
 private struct BranchRow: View {
     let ref: BranchRef
     let title: String
+    @ObservedObject var repo: RepositoryModel
+    @State private var hovering = false
 
     var body: some View {
+        let filtered = repo.isFiltered(ref)
         HStack(spacing: 6) {
             Image(systemName: ref.isHead ? "checkmark" : "arrow.triangle.branch")
                 .font(.system(size: 11, weight: ref.isHead ? .bold : .regular))
@@ -187,11 +190,43 @@ private struct BranchRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
-            if ref.ahead > 0 { Text("\(ref.ahead)↑").foregroundStyle(.secondary) }
-            if ref.behind > 0 { Text("\(ref.behind)↓").foregroundStyle(.secondary) }
-            if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
+            // 与 Fork 一致：悬停或已过滤时，右侧的 ahead/behind 换成过滤按钮。
+            if hovering || filtered {
+                Button { repo.toggleFilter(ref) } label: {
+                    FunnelShape()
+                        .stroke(filtered ? Color.accentColor : Color.secondary,
+                                style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+                        .background(FunnelShape().fill(filtered ? Color.accentColor.opacity(0.25) : .clear))
+                        .frame(width: 11, height: 12)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(filtered ? "Remove from filter" : "Filter commits by this branch")
+            } else {
+                if ref.ahead > 0 { Text("\(ref.ahead)↑").foregroundStyle(.secondary) }
+                if ref.behind > 0 { Text("\(ref.behind)↓").foregroundStyle(.secondary) }
+                if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
+            }
         }
         .font(.system(size: 13))
         .help(ref.name)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// Fork 风格的漏斗图标。
+struct FunnelShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let w = rect.width, h = rect.height
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + w, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.62, y: rect.minY + h * 0.5))
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.62, y: rect.minY + h * 0.88))
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.38, y: rect.minY + h))
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.38, y: rect.minY + h * 0.5))
+        path.closeSubpath()
+        return path
     }
 }
