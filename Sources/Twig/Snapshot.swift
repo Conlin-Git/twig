@@ -1,0 +1,95 @@
+import AppKit
+import TwigCore
+
+/// 开发自检：`Twig --snapshot 输出前缀 [--commits] [--select 路径前缀] (twig://链接 | 仓库路径...)`
+/// 走与外部打开相同的逻辑，加载后把每个窗口渲染为 `前缀-N.png`，并输出窗口/标签清单后退出。
+/// 自检模式不激活应用，窗口放在屏幕外（无需屏幕录制权限，也不打扰当前使用）。
+@MainActor
+enum Snapshot {
+    static func runIfRequested() -> Bool {
+        var arguments = Array(CommandLine.arguments.dropFirst())
+        guard let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count else { return false }
+        let output = arguments[index + 1]
+        arguments.removeSubrange(index...(index + 1))
+        let commits = arguments.contains("--commits")
+        var select: String?
+        if let selectIndex = arguments.firstIndex(of: "--select"), selectIndex + 1 < arguments.count {
+            select = arguments[selectIndex + 1]
+            arguments.removeSubrange(selectIndex...(selectIndex + 1))
+        }
+        AppDelegate.shared.quiet = true
+        let targets = arguments.filter { !$0.hasPrefix("-") }
+        let urls = targets.compactMap { $0.contains("://") ? URL(string: $0) : nil }
+        let paths = targets.filter { !$0.contains("://") }
+        if !paths.isEmpty { AppDelegate.shared.open(OpenRequest(paths: paths, placement: .newWindow)) }
+        if !urls.isEmpty { AppDelegate.shared.application(NSApp, open: urls) }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            if CommandLine.arguments.contains("--exercise"), let repo = WorkspaceWindowController.all.first?.workspace.selected {
+                await exercise(repo)
+            }
+            for controller in WorkspaceWindowController.all {
+                guard let repo = controller.workspace.selected else { continue }
+                if commits { repo.section = .commits }
+                if let select {
+                    repo.selectedChangeIDs = Set(repo.status.all.filter { $0.path.hasPrefix(select) }.prefix(1).map(\.id))
+                } else if !commits, let first = repo.status.all.first {
+                    repo.selectedChangeIDs = [first.id]
+                }
+            }
+            try? await Task.sleep(for: .seconds(2))
+            for (number, controller) in WorkspaceWindowController.all.enumerated() {
+                let tabs = controller.workspace.repositories.map { "\($0.info.title) [\($0.headBranch ?? "-")] \($0.directory.path)" }
+                print("window \(number + 1): \(tabs.count) tab(s)")
+                tabs.forEach { print("  - " + $0) }
+                guard let view = controller.window?.contentView?.superview,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(output)-\(number + 1).png"))
+            }
+            fflush(stdout)
+            NSApp.terminate(nil)
+        }
+        return true
+    }
+
+    /// 自检：依次执行暂存、提交、推送、检出远程分支、切换分支，打印结果。
+    private static func exercise(_ repo: RepositoryModel) async {
+        func report(_ step: String) {
+            print("[\(step)] branch=\(repo.headBranch ?? "-") head=\(repo.headSHA?.prefix(7) ?? "-") staged=\(repo.status.staged.count) unstaged=\(repo.status.unstaged.count) failure=\(repo.failure.map { $0.title + ": " + $0.message } ?? "none")")
+            repo.failure = nil
+        }
+        report("start")
+        await repo.stage(repo.status.unstaged)
+        report("stage all")
+        if let first = repo.status.staged.first { await repo.unstage([first]); report("unstage \(first.path)"); await repo.stage(repo.status.unstaged) }
+        repo.commitSubject = "Twig self-check commit"
+        repo.commitDescription = "Second line of the description"
+        await repo.commit()
+        report("commit")
+        let message = (try? await Git.run(["log", "-1", "--format=%B"], in: repo.directory).text) ?? ""
+        print("  commit message: \(message.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: "⏎"))")
+        if let branch = repo.headBranch {
+            await repo.push(local: branch, remote: "origin", remoteBranch: branch, setUpstream: false)
+            report("push")
+            let remote = (try? await Git.run(["rev-parse", "origin/" + branch], in: repo.directory).text) ?? ""
+            print("  origin/\(branch) == HEAD: \(remote.trimmingCharacters(in: .whitespacesAndNewlines) == repo.headSHA)")
+        }
+        if let develop = repo.branches.first(where: { $0.name == "origin/develop" }) {
+            await repo.checkout(develop)
+            print("  sheet after remote double-click: \(repo.sheet?.id ?? "none")")
+            repo.sheet = nil
+            await repo.checkoutRemote(develop, as: "develop")
+            report("checkout origin/develop as develop")
+            print("  develop upstream: \(repo.currentBranch?.upstream ?? "-")")
+        }
+        if let feature = repo.localBranches.first(where: { $0.name.hasPrefix("feature/") }) {
+            await repo.checkout(feature)
+            report("switch back to \(feature.name)")
+        }
+        if let master = repo.localBranches.first(where: { $0.name == "master" }) {
+            await repo.checkout(master)
+            report("switch to master (checked out in main worktree, expect failure)")
+        }
+    }
+}
