@@ -2,14 +2,26 @@ import SwiftUI
 import TwigCore
 
 /// Fork 风格的操作弹窗：左侧应用图标，右侧粗体标题 + 一句说明，表单标签右对齐带冒号。
-private struct SheetFrame<Content: View>: View {
+struct SheetFrame<Content: View, Footer: View>: View {
     let title: String
     let subtitle: String
     let actionTitle: String
     let actionDisabled: Bool
+    let footer: Footer
     let action: () -> Void
-    @ViewBuilder var content: Content
+    let content: Content
     @Environment(\.dismiss) private var dismiss
+
+    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool,
+         @ViewBuilder footer: () -> Footer, action: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.actionTitle = actionTitle
+        self.actionDisabled = actionDisabled
+        self.footer = footer()
+        self.action = action
+        self.content = content()
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
@@ -23,6 +35,7 @@ private struct SheetFrame<Content: View>: View {
                 }
                 content
                 HStack {
+                    footer
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                     Button(actionTitle) {
@@ -41,8 +54,16 @@ private struct SheetFrame<Content: View>: View {
     }
 }
 
+extension SheetFrame where Footer == EmptyView {
+    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool,
+         action: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.init(title: title, subtitle: subtitle, actionTitle: actionTitle, actionDisabled: actionDisabled,
+                  footer: { EmptyView() }, action: action, content: content)
+    }
+}
+
 /// 表单的一行：右对齐的 “标签:” + 控件。
-private struct FieldRow<Control: View>: View {
+struct FieldRow<Control: View>: View {
     let label: String
     @ViewBuilder var control: Control
 
@@ -91,7 +112,7 @@ enum MenuIcons {
     }()
 }
 
-private func branchLabel(_ name: String) -> some View {
+func branchLabel(_ name: String) -> some View {
     HStack(spacing: 5) {
         BranchGlyph(size: 12).foregroundStyle(.secondary)
         Text(name).lineLimit(1).truncationMode(.tail)

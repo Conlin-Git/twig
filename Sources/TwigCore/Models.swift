@@ -23,12 +23,25 @@ public struct FileChange: Identifiable, Hashable, Sendable {
     public let oldPath: String?
     public let kind: ChangeKind
     public let staged: Bool
+    /// 冲突文件的 porcelain 状态码（如 UU、AA、DU、UD），X 为我方（HEAD），Y 为对方（被合并的分支）。
+    public let conflictCode: String?
 
-    public init(path: String, oldPath: String? = nil, kind: ChangeKind, staged: Bool) {
+    public init(path: String, oldPath: String? = nil, kind: ChangeKind, staged: Bool, conflictCode: String? = nil) {
         self.path = path
         self.oldPath = oldPath
         self.kind = kind
         self.staged = staged
+        self.conflictCode = conflictCode
+    }
+
+    /// 冲突中某一方对文件做了什么：modified / added / deleted。
+    public func conflictChange(ours: Bool) -> String {
+        guard let code = conflictCode, code.count == 2 else { return "modified" }
+        switch ours ? code.first! : code.last! {
+        case "A": return "added"
+        case "D": return "deleted"
+        default: return "modified"
+        }
     }
 
     public var id: String { (staged ? "S:" : "U:") + path }

@@ -84,6 +84,37 @@ struct Avatar: View {
     }
 }
 
+/// 空状态里的单色 Twig 标志（对应 Fork 的圆圈餐叉）：圆圈里一根主干、一条分叉和一片叶子。
+struct TwigLogo: View {
+    var size: CGFloat = 112
+
+    var body: some View {
+        Canvas { context, canvas in
+            let s = canvas.width
+            func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * s, y: y * s) }
+            let color = GraphicsContext.Shading.color(.primary.opacity(0.28))
+            let line = StrokeStyle(lineWidth: s * 0.055, lineCap: .round)
+            context.stroke(Path(ellipseIn: CGRect(x: s * 0.04, y: s * 0.04, width: s * 0.92, height: s * 0.92)),
+                           with: color, style: line)
+            var trunk = Path()
+            trunk.move(to: p(0.42, 0.27)); trunk.addLine(to: p(0.42, 0.75))
+            trunk.move(to: p(0.42, 0.63))
+            trunk.addCurve(to: p(0.62, 0.42), control1: p(0.42, 0.50), control2: p(0.62, 0.56))
+            context.stroke(trunk, with: color, style: StrokeStyle(lineWidth: s * 0.07, lineCap: .round))
+            for center in [p(0.42, 0.27), p(0.42, 0.75), p(0.62, 0.42)] {
+                context.fill(Path(ellipseIn: CGRect(x: center.x - s * 0.07, y: center.y - s * 0.07, width: s * 0.14, height: s * 0.14)),
+                             with: color)
+            }
+            var leaf = Path()
+            leaf.move(to: p(0.66, 0.36))
+            leaf.addCurve(to: p(0.77, 0.22), control1: p(0.65, 0.27), control2: p(0.71, 0.22))
+            leaf.addCurve(to: p(0.66, 0.36), control1: p(0.78, 0.30), control2: p(0.74, 0.36))
+            context.fill(leaf, with: color)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 /// Fork 的分支图标（git-branch 字形）。
 struct BranchGlyph: View {
     var size: CGFloat = 13

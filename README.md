@@ -12,7 +12,7 @@ Twig 是一个 Fork 风格的 macOS Git 客户端。它解决的问题是：外�
 | Local Changes | Unstaged / Staged 文件树（Stage / Unstage、双击切换、右键菜单），右侧 diff（双行号、单词级高亮），底部提交区（Commit subject、Description、Amend、⌘↩ 提交） |
 | All Commits | 提交图（泳道、合并节点）、ref 标签、作者、SHA、日期；下方 Commit / Changes 详情与文件 diff |
 
-本期支持的操作：查看改动、暂存/取消暂存、提交（含 Amend）、Fetch、Pull、Push、切换分支（双击本地分支、活动框下拉；双击远程分支会建立跟踪分支后检出）。
+本期支持的操作：查看改动、暂存/取消暂存、提交（含 Amend）、Fetch、Pull、Push、切换分支（双击本地分支、活动框下拉；双击远程分支会建立跟踪分支后检出）、合并（右键分支 › Merge into '当前分支'…，冲突时可选用一侧、在 Twig 内逐块合并或用外部工具，提示条可 Abort）。
 
 ## 开放接口
 
@@ -82,6 +82,6 @@ https://github.com/Conlin-Git/twig/releases/latest/download/Twig.dmg
 不需要屏幕录制权限，不激活应用，窗口放在屏幕外：
 
 ```bash
-Twig --snapshot /tmp/shot [--commits] [--select 路径前缀] [--sheet pull|push|track] ("twig://open?..." | 仓库路径...)
+Twig --snapshot /tmp/shot [--commits] [--select 路径前缀] [--sheet pull|push|track|merge:分支|mergetool] [--merge 分支] [--about] ("twig://open?..." | 仓库路径...)   # 不给仓库时截空状态窗口
 Twig --snapshot /tmp/shot --exercise <仓库>   # 依次执行暂存、提交、推送、检出、切换分支（会真实修改该仓库）
 ```

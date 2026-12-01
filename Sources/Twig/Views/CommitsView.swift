@@ -338,7 +338,7 @@ struct CommitDetailView: View {
             Divider()
             HSplitView {
                 List(selection: $repo.selectedCommitFileID) {
-                    ForEach(FileTree.rows(for: detail.files)) { row in
+                    ForEach(detail.rows) { row in
                         FileTreeRowView(row: row).tag(row.id)
                             .listRowSeparator(.hidden)
                     }
@@ -349,6 +349,7 @@ struct CommitDetailView: View {
                     DiffHeader(file: detail.files.first { $0.id == repo.selectedCommitFileID })
                     Divider()
                     DiffView(lines: repo.commitFileDiff, placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
+                        .id(repo.selectedCommitFileID)
                 }
                 .frame(minWidth: 320, maxWidth: .infinity)
             }

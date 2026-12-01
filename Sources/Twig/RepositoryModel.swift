@@ -10,14 +10,34 @@ final class RepositoryModel: ObservableObject, Identifiable {
     enum Sheet: Identifiable {
         case push, pull
         case checkoutRemote(BranchRef)
+        case merge(BranchRef)
+        case mergeTool(FileChange)
 
         var id: String {
             switch self {
             case .push: "push"
             case .pull: "pull"
             case .checkoutRemote(let ref): "checkout:" + ref.fullName
+            case .merge(let ref): "merge:" + ref.fullName
+            case .mergeTool(let file): "mergetool:" + file.path
             }
         }
+    }
+
+    /// 冲突卡片上显示的提交信息。
+    struct CommitSummary: Equatable {
+        let author: String
+        let email: String
+        let date: Date
+        let subject: String
+    }
+
+    /// 正在进行的合并（存在 MERGE_HEAD）。
+    struct MergeState: Equatable {
+        /// 被合并的分支（取自 MERGE_MSG），如 feature/x。
+        let source: String
+        let theirs: CommitSummary?
+        let ours: CommitSummary?
     }
 
     struct Failure: Identifiable {
@@ -31,6 +51,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let message: String
         let committer: String
         let files: [FileChange]
+        let rows: [FileTreeRow]
     }
 
     let id = UUID()
@@ -46,7 +67,11 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     @Published var selectedChangeIDs: Set<String> = [] { didSet { if oldValue != selectedChangeIDs { reloadChangeDiff() } } }
     @Published private(set) var changeDiff: [DiffLine] = []
-    @Published var collapsedFolders: Set<String> = []
+    @Published var collapsedFolders: Set<String> = [] { didSet { if oldValue != collapsedFolders { rebuildTrees() } } }
+    /// Unstaged / Staged 文件树（在后台算好缓存，文件很多时界面不必每次重算）。
+    @Published private(set) var unstagedRows: [FileTreeRow] = []
+    @Published private(set) var stagedRows: [FileTreeRow] = []
+    @Published private(set) var mergeState: MergeState?
 
     /// 当前可见的提交（已去掉折叠合并隐藏的提交）。
     @Published private(set) var commits: [Commit] = []
@@ -85,6 +110,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private var diffTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var fileDiffTask: Task<Void, Never>?
+    private var treeTask: Task<Void, Never>?
+    private var mergeMessageLoaded = false
 
     init(info: RepositoryInfo) {
         self.info = info
@@ -127,18 +154,25 @@ final class RepositoryModel: ObservableObject, Identifiable {
         async let headOutput = try? Git.run(["symbolic-ref", "--short", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
         async let shaOutput = try? Git.run(["rev-parse", "--verify", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
 
-        let newStatus = (await statusOutput).map { StatusParser.parse($0.data) } ?? WorkingStatus()
-        let newBranches = (await refsOutput).map { RefParser.parse($0.text) } ?? []
+        async let mergeHeadOutput = try? Git.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
+        // 文件很多时解析也要时间，放到后台线程。
+        let statusData = (await statusOutput)?.data, refsText = (await refsOutput)?.text
+        let (newStatus, newBranches) = await Task.detached(priority: .userInitiated) {
+            (statusData.map { StatusParser.parse($0) } ?? WorkingStatus(), refsText.map { RefParser.parse($0) } ?? [])
+        }.value
         let newRemotes = (await remotesOutput)?.text.split(separator: "\n").map(String.init) ?? []
         let head = (await headOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let sha = (await shaOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if status != newStatus {
             status = newStatus
+            rebuildTrees()
             let ids = Set(newStatus.all.map(\.id))
             let kept = selectedChangeIDs.intersection(ids)
             if kept != selectedChangeIDs { selectedChangeIDs = kept } else { reloadChangeDiff() }
         }
+        let mergeHead = (await mergeHeadOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        await updateMergeState(mergeHead: mergeHead.isEmpty ? nil : mergeHead)
         if branches != newBranches { branches = newBranches }
         let existing = Set(newBranches.map(\.fullName))
         if filteredRefs.contains(where: { !existing.contains($0) }) { filteredRefs.removeAll { !existing.contains($0) } }
@@ -212,6 +246,136 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
     }
 
+    // MARK: - 文件树缓存
+
+    private func rebuildTrees() {
+        treeTask?.cancel()
+        let unstaged = status.unstaged, staged = status.staged, collapsed = collapsedFolders
+        treeTask = Task {
+            let (u, st) = await Task.detached(priority: .userInitiated) { () -> ([FileTreeRow], [FileTreeRow]) in
+                func folders(_ prefix: String) -> Set<String> {
+                    Set(collapsed.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(2)) })
+                }
+                return (FileTree.rows(for: unstaged, collapsed: folders("U|")), FileTree.rows(for: staged, collapsed: folders("S|")))
+            }.value
+            guard !Task.isCancelled else { return }
+            if unstagedRows != u { unstagedRows = u }
+            if stagedRows != st { stagedRows = st }
+        }
+    }
+
+    // MARK: - 合并
+
+    var isMerging: Bool { mergeState != nil }
+    var conflictedFiles: [FileChange] { status.unstaged.filter { $0.kind == .conflicted } }
+
+    private func gitPath(_ name: String) async -> URL? {
+        guard let path = try? await Git.run(["rev-parse", "--git-path", name], in: directory, readOnly: true).text
+            .trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        return path.hasPrefix("/") ? URL(fileURLWithPath: path) : directory.appendingPathComponent(path)
+    }
+
+    private func summary(_ revision: String) async -> CommitSummary? {
+        guard let text = try? await Git.run(["log", "-1", "--format=%an%x1f%ae%x1f%at%x1f%s", revision], in: directory, readOnly: true).text
+        else { return nil }
+        let fields = text.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1f}")
+        guard fields.count >= 4 else { return nil }
+        return CommitSummary(author: fields[0], email: fields[1], date: Date(timeIntervalSince1970: TimeInterval(fields[2]) ?? 0),
+                             subject: fields[3...].joined(separator: "\u{1f}"))
+    }
+
+    /// 进入合并状态时读取 MERGE_MSG（被合并分支名、预填提交说明）和两侧的提交信息。
+    private func updateMergeState(mergeHead: String?) async {
+        guard let mergeHead else {
+            if mergeState != nil { mergeState = nil }
+            mergeMessageLoaded = false
+            await prefillSquashMessage()
+            return
+        }
+        guard mergeState == nil || !mergeMessageLoaded else { return }
+        mergeMessageLoaded = true
+        let message = await gitPath("MERGE_MSG").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        async let theirs = summary(mergeHead)
+        async let ours = summary("HEAD")
+        mergeState = MergeState(source: MergeMessage.source(from: message) ?? String(mergeHead.prefix(7)),
+                                theirs: await theirs, ours: await ours)
+        if commitSubject.isEmpty, commitDescription.isEmpty, !message.isEmpty {
+            let parts = MergeMessage.split(message)
+            commitSubject = parts.subject
+            commitDescription = parts.description
+        }
+    }
+
+    /// Squash 合并没有 MERGE_HEAD，只有 SQUASH_MSG：同样预填提交说明。
+    private func prefillSquashMessage() async {
+        guard commitSubject.isEmpty, commitDescription.isEmpty, !status.staged.isEmpty,
+              let url = await gitPath("SQUASH_MSG"), let message = try? String(contentsOf: url, encoding: .utf8),
+              commitSubject.isEmpty, commitDescription.isEmpty else { return }
+        let parts = MergeMessage.split(message)
+        commitSubject = parts.subject
+        commitDescription = parts.description
+    }
+
+    /// 合并前预判是否会冲突（git merge-tree，需要 git 2.38+；不支持时返回 nil）。
+    func mergeWillConflict(_ ref: BranchRef) async -> Bool? {
+        guard let output = try? await Git.run(["merge-tree", "--write-tree", "--quiet", "HEAD", ref.name], in: directory,
+                                              readOnly: true, allowedStatus: [0, 1]) else { return nil }
+        return output.status == 1
+    }
+
+    func merge(_ ref: BranchRef, type: MergeType) async {
+        mergeMessageLoaded = false
+        await perform("Merging \(ref.name)…") {
+            try await Git.run(type.arguments + [ref.name], in: directory)
+        }
+        if !conflictedFiles.isEmpty {
+            section = .changes
+            if let first = conflictedFiles.first { selectedChangeIDs = [first.id] }
+        }
+    }
+
+    func abortMerge() async {
+        let alert = NSAlert()
+        alert.messageText = "Do you want to abort the merge?"
+        alert.informativeText = "All uncommitted changes will be lost."
+        alert.addButton(withTitle: "Abort merge")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        await perform("Aborting merge…") {
+            try await Git.run(["merge", "--abort"], in: directory)
+        }
+        commitSubject = ""
+        commitDescription = ""
+    }
+
+    /// 选用某一方的版本解决冲突；该方删除了文件时按删除处理。
+    func resolve(_ file: FileChange, using side: ConflictSide) async {
+        let deleted = file.conflictChange(ours: side == .ours) == "deleted"
+        await perform("Resolving \(file.fileName)…") {
+            if deleted {
+                try await Git.run(["rm", "-q", "--", file.path], in: directory)
+            } else {
+                try await Git.run(["checkout", side == .ours ? "--ours" : "--theirs", "--", file.path], in: directory)
+                try await Git.run(["add", "--", file.path], in: directory)
+            }
+        }
+    }
+
+    /// 内置合并工具：写入合并结果并标记为已解决。
+    func resolve(_ file: FileChange, content: String) async {
+        await perform("Resolving \(file.fileName)…") {
+            try content.write(to: directory.appendingPathComponent(file.path), atomically: true, encoding: .utf8)
+            try await Git.run(["add", "--", file.path], in: directory)
+        }
+    }
+
+    /// 用 git mergetool 打开外部合并工具（未配置时 git 会自动选用 FileMerge 等可用工具）。
+    func openExternalMergeTool(_ file: FileChange) async {
+        await perform("Merging \(file.fileName) in external tool…") {
+            try await Git.run(["mergetool", "--no-prompt", "--", file.path], in: directory)
+        }
+    }
+
     // MARK: - 改动 diff
 
     var selectedChange: FileChange? {
@@ -257,13 +421,18 @@ final class RepositoryModel: ObservableObject, Identifiable {
             async let files = try? Git.run(["show", "--format=", "--name-status", "-z", "-M", "--diff-merges=first-parent", commit.sha],
                                            in: dir, readOnly: true)
             async let body = try? Git.run(["show", "-s", "--format=%B%x1f%cn%x1f%ct", commit.sha], in: dir, readOnly: true)
-            let parsedFiles = (await files).map { NameStatusParser.parse($0.data) } ?? []
+            let filesData = (await files)?.data
+            let (parsedFiles, rows) = await Task.detached(priority: .userInitiated) { () -> ([FileChange], [FileTreeRow]) in
+                let parsed = filesData.map { NameStatusParser.parse($0) } ?? []
+                return (parsed, FileTree.rows(for: parsed))
+            }.value
             let fields = (await body)?.text.components(separatedBy: "\u{1f}") ?? []
             guard !Task.isCancelled else { return }
             commitDetail = CommitDetail(commit: commit,
                                         message: fields.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? commit.subject,
                                         committer: fields.count > 1 ? fields[1] : "",
-                                        files: parsedFiles)
+                                        files: parsedFiles,
+                                        rows: rows)
             let keep = parsedFiles.first { $0.id == selectedCommitFileID }
             selectedCommitFileID = keep?.id ?? parsedFiles.first?.id
             if keep != nil { reloadCommitFileDiff() }
@@ -366,8 +535,16 @@ final class RepositoryModel: ObservableObject, Identifiable {
     func stage(_ files: [FileChange]) async {
         guard !files.isEmpty else { return }
         let previous = selectedChangeIDs
+        let all = Set(status.unstaged.map(\.path))
+        let paths = Set(files.map(\.path))
         let ok = await perform("Staging…") {
-            try await Git.run(["add", "-A", "--"] + files.map(\.path), in: directory)
+            if paths == all {
+                try await Git.run(["add", "-A"], in: directory)
+            } else {
+                // 路径通过 stdin 传入，文件很多时不会超出命令行长度限制。
+                try await Git.run(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
+                                  input: Self.pathspec(paths))
+            }
         }
         if ok { moveSelection(previous, files: files, toStaged: true) }
     }
@@ -378,12 +555,19 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let previous = selectedChangeIDs
         let ok = await perform("Unstaging…") {
             if hasHEAD {
-                try await Git.run(["reset", "-q", "HEAD", "--"] + paths, in: directory, allowedStatus: [0, 1])
+                try await Git.run(["reset", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
+                                  input: Self.pathspec(paths), allowedStatus: [0, 1])
             } else {
-                try await Git.run(["rm", "--cached", "-r", "-q", "--"] + paths, in: directory)
+                try await Git.run(["rm", "--cached", "-r", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
+                                  input: Self.pathspec(paths))
             }
         }
         if ok { moveSelection(previous, files: files, toStaged: false) }
+    }
+
+    /// 以 NUL 分隔、按字面匹配的路径列表（配合 --pathspec-file-nul）。
+    private static func pathspec<S: Sequence>(_ paths: S) -> String where S.Element == String {
+        paths.map { ":(literal)" + $0 }.joined(separator: "\0")
     }
 
     /// 暂存/取消暂存后让选中项跟到另一个列表，diff 保持可见。
@@ -396,12 +580,14 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     func commit() async {
         let subject = commitSubject.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !subject.isEmpty, amend || !status.staged.isEmpty else { return }
+        guard !subject.isEmpty, amend || isMerging || !status.staged.isEmpty else { return }
         let body = commitDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = body.isEmpty ? subject : subject + "\n\n" + body
         let isAmend = amend
+        let cleanup = isMerging ? ["--cleanup=strip"] : []
         let ok = await perform(isAmend ? "Amending…" : "Committing…") {
-            try await Git.run(["commit", "-F", "-"] + (isAmend ? ["--amend"] : []), in: directory, input: message)
+            // 合并提交的说明里带有 git 生成的 “# Conflicts:” 注释，提交时去掉注释行。
+            try await Git.run(["commit", "-F", "-"] + cleanup + (isAmend ? ["--amend"] : []), in: directory, input: message)
         }
         if ok {
             commitSubject = ""

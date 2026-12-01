@@ -18,8 +18,13 @@ struct ChangesView: View {
             VStack(spacing: 0) {
                 DiffHeader(file: repo.selectedChange)
                 Divider()
-                DiffView(lines: repo.changeDiff,
-                         placeholder: repo.status.all.isEmpty ? "No local changes" : "Select a file to view changes")
+                if let file = repo.selectedChange, file.kind == .conflicted {
+                    ConflictView(repo: repo, file: file).id(file.id)
+                } else {
+                    DiffView(lines: repo.changeDiff,
+                             placeholder: repo.status.all.isEmpty ? "No local changes" : "Select a file to view changes")
+                        .id(repo.selectedChange?.id)
+                }
                 Divider()
                 CommitComposer(repo: repo)
             }
@@ -54,7 +59,7 @@ struct FileListPane: View {
             }
             Divider()
             List(selection: selection) {
-                ForEach(FileTree.rows(for: files, collapsed: collapsedForPane)) { row in
+                ForEach(staged ? repo.stagedRows : repo.unstagedRows) { row in
                     FileTreeRowView(row: row, collapsed: isCollapsed(row)) { toggle(row) }
                         .tag(row.id)
                         .listRowSeparator(.hidden)
@@ -83,10 +88,6 @@ struct FileListPane: View {
     }
 
     private var prefix: String { staged ? "S|" : "U|" }
-    private var collapsedForPane: Set<String> {
-        Set(repo.collapsedFolders.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(2)) })
-    }
-
     private func isCollapsed(_ row: FileTreeRow) -> Bool {
         if case .folder(let path) = row.kind { return repo.collapsedFolders.contains(prefix + path) }
         return false
@@ -116,7 +117,15 @@ struct FileTreeRowView: View {
                 Text(row.name).lineLimit(1)
             case .file(let file):
                 Spacer().frame(width: 10)
-                StatusBadge(kind: file.kind)
+                if file.kind == .conflicted {
+                    // Fork 用黄色警告三角标出冲突文件。
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.multicolor)
+                        .font(.system(size: 11))
+                        .frame(width: 14, height: 14)
+                } else {
+                    StatusBadge(kind: file.kind)
+                }
                 Image(systemName: "doc").foregroundStyle(.secondary)
                 Text(row.name).lineLimit(1).truncationMode(.middle)
                     .strikethrough(file.kind == .deleted, color: .secondary)
@@ -142,7 +151,7 @@ struct CommitComposer: View {
 
     private var canCommit: Bool {
         !repo.isBusy && !repo.commitSubject.trimmingCharacters(in: .whitespaces).isEmpty
-            && (repo.amend || !repo.status.staged.isEmpty)
+            && (repo.amend || repo.isMerging || !repo.status.staged.isEmpty)
     }
 
     var body: some View {
