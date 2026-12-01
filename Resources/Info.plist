@@ -6,35 +6,6 @@
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
 	<string>Twig</string>
-	<key>CFBundleExecutable</key>
-	<string>Twig</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.conlin.Twig</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>Twig</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>CFBundleURLName</key>
-			<string>com.conlin.Twig</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>twig</string>
-			</array>
-		</dict>
-	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -50,8 +21,35 @@
 			</array>
 		</dict>
 	</array>
-	<key>TwigUpdateRepository</key>
-	<string>Conlin-Git/twig</string>
+	<key>CFBundleExecutable</key>
+	<string>Twig</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.conlin.Twig</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Twig</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.conlin.Twig</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>twig</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>2</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
@@ -60,9 +58,11 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-	<key>NSPrincipalClass</key>
-	<string>NSApplication</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Twig — a Fork-style Git client.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>TwigUpdateRepository</key>
+	<string>Conlin-Git/twig</string>
 </dict>
 </plist>

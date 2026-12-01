@@ -41,6 +41,7 @@ enum Snapshot {
             for (number, controller) in WorkspaceWindowController.all.enumerated() {
                 let tabs = controller.workspace.repositories.map { "\($0.info.title) [\($0.headBranch ?? "-")] \($0.directory.path)" }
                 print("window \(number + 1): \(tabs.count) tab(s)")
+                if let size = controller.window?.frame.size { print("  size: \(Int(size.width))x\(Int(size.height))") }
                 tabs.forEach { print("  - " + $0) }
                 guard let view = controller.window?.contentView?.superview,
                       let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
