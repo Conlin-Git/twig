@@ -21,8 +21,9 @@ Twig 是一个 Fork 风格的 macOS Git 客户端。它解决的问题是：外�
 | 提交右键 | New Branch / New Tag、Rebase 到此处、交互式 Rebase（Pick/Edit/Reword/Squash/Fixup/Drop、上下移动）、Reset（Soft/Mixed/Hard）、Checkout Commit、Cherry-pick / Revert（合并提交选父提交、可不提交、-x、冲突预判）、Save as Patch、Compare to Local Changes、Copy Commit SHA（⌘C） |
 | 分支右键 | Checkout、Fast-Forward 到上游、Pull / Push、Merge / Rebase / 交互式 Rebase、New Branch / Tag、Tracking（设置/移除上游）、Rename、Delete（可同时删远程分支）、Copy Branch Name；远程分支另有 Pull into、Delete 远程分支 |
 | 远程 / 标签 / 储藏 | 远程：Fetch、Edit、Delete、Add New Remote；标签：Checkout、Push、Merge / Rebase、Delete（可同时删远程）；储藏：Save（Stage new files）、Apply（可应用后删除）、Rename、Delete |
+| 工作树 | 侧边栏 Worktrees（其他工作树）：Open（在当前窗口新开标签）、Show in Finder、Delete（有改动时再确认强制删除）、Copy Path；本地分支 › Checkout as Worktree…；Repository › New Worktree…（Start at + 新分支名，默认位置 `仓库名-worktrees/分支名`） |
 | 本地改动右键 | Open、Show in Finder、Stage / Unstage（All）、Discard Changes、Ignore（文件 / 同扩展名 / 自定义规则）、Stash 选中文件、Save as Patch、Copy Path |
-| Repository 菜单 | Fetch…（可 Fetch all remotes）、Quick Fetch / Pull / Push（按住 ⌥）、Pull（Stash and reapply）、Push（Push all tags、Force push）、Save Stash、New Branch、New Tag、Apply Patch |
+| Repository 菜单 | Fetch…（可 Fetch all remotes）、Quick Fetch / Pull / Push（按住 ⌥）、Pull（Stash and reapply）、Push（Push all tags、Force push）、Save Stash、New Branch、New Tag、New Worktree、Apply Patch |
 | 进行中的操作 | Rebase / Cherry-pick / Revert 冲突或 edit 停下时，提示条提供 Abort / Skip / Continue，冲突解决与合并共用 |
 
 所有 git 命令参数集中在 `TwigCore/Operations.swift`，`swift test` 会在临时仓库中逐条真实执行并核对结果。

@@ -80,6 +80,9 @@ enum Snapshot {
                 case "track": if let ref = repo.branches.first(where: \.isRemote) { repo.sheet = .checkoutRemote(ref) }
                 case "mergetool": if let file = repo.conflictedFiles.first { repo.sheet = .mergeTool(file) }
                 case "fetch": repo.sheet = .fetch
+                case "worktree": repo.sheet = .newWorktree(nil)
+                case let name? where name.hasPrefix("worktree:"):
+                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(9) }) { repo.sheet = .newWorktree(ref) }
                 case "stash": repo.sheet = .saveStash([])
                 case "remote": repo.sheet = .remote(repo.remotes.first)
                 case "newbranch": if let target = repo.headTarget { repo.sheet = .newBranch(target) }

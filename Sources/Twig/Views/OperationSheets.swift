@@ -702,3 +702,108 @@ struct IgnoreSheet: View {
         .onAppear { pattern = initial }
     }
 }
+
+// MARK: - Worktree
+
+/// Fork 的两个工作树弹窗：
+/// - ref 不为 nil：Checkout Branch as Worktree（Local branch + Location）。
+/// - ref 为 nil：Repository › New Worktree… 的 Create Worktree（Start at + Branch name + Location，总是新建分支）。
+struct NewWorktreeSheet: View {
+    @ObservedObject var repo: RepositoryModel
+    let ref: BranchRef?
+    @State private var start = ""
+    @State private var newBranch = ""
+    @State private var path = ""
+    @State private var pathEdited = false
+
+    private var branchName: String { ref?.name ?? trimmed(newBranch) }
+    private var startRefs: [BranchRef] { repo.localBranches + repo.remoteBranches }
+
+    private var error: String? {
+        if let ref, let other = repo.worktree(checkingOut: ref.name) {
+            return "'\(ref.name)' is already checked out at \(other.path)."
+        }
+        if ref == nil, !trimmed(newBranch).isEmpty {
+            if repo.localBranches.contains(where: { $0.name == trimmed(newBranch) }) { return "A branch with this name already exists." }
+            if let message = RefName.validationError(trimmed(newBranch)) { return message }
+        }
+        let value = expanded(path)
+        if !value.isEmpty, FileManager.default.fileExists(atPath: value),
+           !((try? FileManager.default.contentsOfDirectory(atPath: value))?.isEmpty ?? false) {
+            return "The folder already exists and is not empty."
+        }
+        return nil
+    }
+
+    var body: some View {
+        SheetFrame(title: ref == nil ? "Create Worktree" : "Checkout Branch as Worktree",
+                   subtitle: ref == nil ? "Create branch and checkout it in a separate worktree" : "Checkout branch in separate worktree",
+                   actionTitle: "Create",
+                   actionDisabled: branchName.isEmpty || expanded(path).isEmpty || error != nil || (ref == nil && start.isEmpty)) {
+            let target = expanded(path), name = branchName, from = start
+            Task {
+                if ref != nil {
+                    await repo.addWorktree(path: target, existing: name, newBranch: nil, start: "", track: false)
+                } else {
+                    await repo.addWorktree(path: target, existing: nil, newBranch: name, start: from, track: false)
+                }
+            }
+        } content: {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+                if let ref {
+                    FieldRow(label: "Local branch") { branchLabel(ref.name) }
+                } else {
+                    FieldRow(label: "Start at") {
+                        Picker("", selection: $start) {
+                            ForEach(startRefs) { ref in
+                                Label { Text(ref.name) } icon: { Image(nsImage: ref.isRemote ? MenuIcons.remote : MenuIcons.branch) }
+                                    .tag(ref.name)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    FieldRow(label: "Branch name") {
+                        TextField("", text: $newBranch, prompt: Text("Enter Branch Name")).textFieldStyle(.roundedBorder)
+                    }
+                }
+                FieldRow(label: "Location") {
+                    HStack(spacing: 4) {
+                        TextField("", text: Binding(get: { path }, set: { path = $0; pathEdited = true }))
+                            .textFieldStyle(.roundedBorder)
+                        Button { choose() } label: { Image(systemName: "folder") }
+                            .buttonStyle(.borderless)
+                            .help("Choose location")
+                    }
+                }
+            }
+            ValidationText(message: error)
+        }
+        .onAppear {
+            start = repo.headBranch ?? repo.localBranches.first?.name ?? ""
+            updatePath()
+        }
+        .onChange(of: branchName) { _, _ in updatePath() }
+    }
+
+    private func expanded(_ text: String) -> String { (trimmed(text) as NSString).expandingTildeInPath }
+
+    private func updatePath() {
+        guard !pathEdited else { return }
+        path = branchName.isEmpty ? "" : (repo.defaultWorktreePath(for: branchName) as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose"
+        panel.directoryURL = URL(fileURLWithPath: (repo.defaultWorktreePath(for: "x") as NSString).deletingLastPathComponent)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // 选的是空目录就直接用；否则在其中按分支名建子目录。
+        let empty = (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.isEmpty ?? false
+        let name = (repo.defaultWorktreePath(for: branchName.isEmpty ? "worktree" : branchName) as NSString).lastPathComponent
+        path = ((empty ? url.path : url.appendingPathComponent(name).path) as NSString).abbreviatingWithTildeInPath
+        pathEdited = true
+    }
+}

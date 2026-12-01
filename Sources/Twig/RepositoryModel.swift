@@ -39,6 +39,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
         case renameStash(StashEntry)
         case remote(String?)
         case ignore(String)
+        /// Checkout as Worktree…（指定分支）或 Repository › New Worktree…（nil）。
+        case newWorktree(BranchRef?)
 
         var id: String {
             switch self {
@@ -66,6 +68,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
             case .renameStash(let stash): "renamestash:" + stash.sha
             case .remote(let name): "remote:" + (name ?? "")
             case .ignore(let pattern): "ignore:" + pattern
+            case .newWorktree(let ref): "worktree:" + (ref?.fullName ?? "")
             }
         }
     }
@@ -114,6 +117,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var remotes: [String] = []
     @Published private(set) var tags: [TagRef] = []
     @Published private(set) var stashes: [StashEntry] = []
+    @Published private(set) var worktrees: [Worktree] = []
     @Published private(set) var headBranch: String?
     @Published private(set) var headSHA: String?
     @Published private(set) var loaded = false
@@ -210,6 +214,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         async let tagsOutput = try? Git.run(["for-each-ref", "--sort=-creatordate", "--format=" + TagParser.format, "refs/tags"],
                                             in: dir, readOnly: true)
         async let stashOutput = try? Git.run(["stash", "list", "--format=" + StashParser.format], in: dir, readOnly: true)
+        async let worktreeOutput = try? Git.run(WorktreeParser.arguments, in: dir, readOnly: true)
         // 文件很多时解析也要时间，放到后台线程。
         let statusData = (await statusOutput)?.data, refsText = (await refsOutput)?.text
         let (newStatus, newBranches) = await Task.detached(priority: .userInitiated) {
@@ -230,6 +235,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let newStashes = (await stashOutput).map { StashParser.parse($0.text) } ?? []
         if tags != newTags { tags = newTags }
         if stashes != newStashes { stashes = newStashes }
+        let newWorktrees = (await worktreeOutput).map { WorktreeParser.parse($0.data) } ?? []
+        if worktrees != newWorktrees { worktrees = newWorktrees }
         if branches != newBranches { branches = newBranches }
         await updateMergeState(OperationState.detect(gitDirectory: info.gitDirectory))
         let existing = Set(newBranches.map(\.fullName))
