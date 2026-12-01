@@ -35,6 +35,7 @@ struct WorkspaceContentView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
+                .tabDropTarget(workspace, shape: Rectangle())
                 Divider()
                 TwigLogo(size: 112)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,6 +121,7 @@ struct TabBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
+        .tabDropTarget(workspace, shape: Rectangle())
     }
 
     private func close(_ id: UUID) {
@@ -171,6 +173,7 @@ private struct RepositoryTab: View {
         .overlay(Capsule().stroke(Color.primary.opacity(selected ? 0.18 : 0), lineWidth: 1))
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        .tabDraggable(repo)
         .onHover { hovering = $0 }
         .help(repo.directory.path)
         .contextMenu {
@@ -189,7 +192,11 @@ struct ActivityView: View {
     var body: some View {
         Group {
             if let repo = workspace.selected {
+                // 单仓库窗口没有标签栏，拖动活动框即拖动这个仓库标签。
                 ActivityContent(repo: repo).id(repo.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .tabDraggable(repo)
             } else {
                 VStack(spacing: 1) {
                     Text("Welcome to Twig!").font(.system(size: 13, weight: .bold))
@@ -199,6 +206,7 @@ struct ActivityView: View {
         }
         .frame(width: 300, height: 40)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+        .tabDropTarget(workspace, shape: RoundedRectangle(cornerRadius: 7))
         // 图标+文字模式下工具栏为标签预留了底部空间，自定义视图被放在上方；
         // 把活动框下移到整条工具栏的垂直中间（与 Fork 一致）。
         .offset(y: 9)

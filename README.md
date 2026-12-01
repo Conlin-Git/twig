@@ -8,7 +8,7 @@ Twig 是一个 Fork 风格的 macOS Git 客户端。它解决的问题是：外�
 | --- | --- |
 | 左侧整高侧边栏 | 仓库名与 ⋯ 菜单、Local Changes (N)、All Commits、Filter、Branches（按 `/` 分目录、ahead/behind）、Remotes |
 | 工具栏 | Fetch / Pull / Push，中间活动框显示仓库名和当前分支（下拉可切换分支），执行中显示进度 |
-| 标签栏 | 一个仓库一个标签，worktree 显示为 `主仓库: 工作树`；悬停出现关闭按钮，`+` 打开新仓库 |
+| 标签栏 | 一个仓库一个标签，worktree 显示为 `主仓库: 工作树`；悬停出现关闭按钮，`+` 打开新仓库；标签（单仓库窗口拖活动框）拖到另一个窗口的标签栏或活动框即并入该窗口，拖到窗口外松开则拆出为独立窗口 |
 | Local Changes | Unstaged / Staged 文件树（Stage / Unstage、双击切换、右键菜单），右侧 diff（双行号、单词级高亮），底部提交区（Commit subject、Description、Amend、⌘↩ 提交） |
 | All Commits | 提交图（泳道、合并节点）、ref 标签、作者、SHA、日期；下方 Commit / Changes 详情与文件 diff |
 

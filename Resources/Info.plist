@@ -62,6 +62,19 @@
 	<string>Twig — a Fork-style Git client.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Twig Repository Tab</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.conlin.twig.tab</string>
+		</dict>
+	</array>
 	<key>TwigUpdateRepository</key>
 	<string>Conlin-Git/twig</string>
 </dict>
