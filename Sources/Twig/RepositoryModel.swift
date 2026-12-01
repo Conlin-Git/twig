@@ -48,7 +48,11 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var changeDiff: [DiffLine] = []
     @Published var collapsedFolders: Set<String> = []
 
+    /// 当前可见的提交（已去掉折叠合并隐藏的提交）。
     @Published private(set) var commits: [Commit] = []
+    /// 已折叠的合并提交。
+    @Published private(set) var collapsedMerges: Set<String> = []
+    private var loadedCommits: [Commit] = []
     @Published private(set) var graph: [GraphRow] = []
     @Published private(set) var graphWidth = 1
     @Published var selectedCommitSHA: String? { didSet { if oldValue != selectedCommitSHA { reloadCommitDetail() } } }
@@ -165,15 +169,41 @@ final class RepositoryModel: ObservableObject, Identifiable {
             commits = []; graph = []
             return
         }
-        let (parsed, layout) = await Task.detached(priority: .userInitiated) { () -> ([Commit], (rows: [GraphRow], width: Int)) in
-            let parsed = LogParser.parse(output.data, remotes: remoteSet)
-            return (parsed, CommitGraph.layout(parsed))
+        loadedCommits = await Task.detached(priority: .userInitiated) { LogParser.parse(output.data, remotes: remoteSet) }.value
+        let loaded = Set(loadedCommits.map(\.sha))
+        collapsedMerges = collapsedMerges.filter(loaded.contains)
+        await applyCollapse()
+    }
+
+    /// 按折叠状态得到可见提交并重新排布提交图。
+    private func applyCollapse() async {
+        let all = loadedCommits, collapsed = collapsedMerges, head: Set<String> = headSHA.map { [$0] } ?? []
+        let (visible, layout) = await Task.detached(priority: .userInitiated) { () -> ([Commit], (rows: [GraphRow], width: Int)) in
+            let hidden = MergeCollapse.hiddenCommits(in: all, collapsed: collapsed, protected: head)
+            let shown = MergeCollapse.visible(all, hiding: hidden)
+            return (all.filter { !hidden.contains($0.sha) }, CommitGraph.layout(shown))
         }.value
-        commits = parsed
+        guard all == loadedCommits, collapsed == collapsedMerges else { return }
+        commits = visible
         graph = layout.rows
         graphWidth = layout.width
-        if selectedCommitSHA == nil || !parsed.contains(where: { $0.sha == selectedCommitSHA }) {
-            selectedCommitSHA = parsed.first { $0.sha == headSHA }?.sha ?? parsed.first?.sha
+        if selectedCommitSHA == nil || !visible.contains(where: { $0.sha == selectedCommitSHA }) {
+            selectedCommitSHA = visible.first { $0.sha == headSHA }?.sha ?? visible.first?.sha
+        }
+    }
+
+    func isCollapsed(_ commit: Commit) -> Bool { collapsedMerges.contains(commit.sha) }
+
+    /// 点击合并节点：折叠或展开该合并带入的分支提交。
+    func toggleCollapse(_ commit: Commit) {
+        guard commit.parents.count > 1 else { return }
+        if collapsedMerges.contains(commit.sha) { collapsedMerges.remove(commit.sha) } else { collapsedMerges.insert(commit.sha) }
+        let selected = selectedCommitSHA
+        Task {
+            await applyCollapse()
+            if selected != selectedCommitSHA || !commits.contains(where: { $0.sha == selected }) {
+                selectedCommitSHA = commit.sha
+            }
         }
     }
 

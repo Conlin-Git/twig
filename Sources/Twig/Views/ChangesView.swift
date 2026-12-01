@@ -57,6 +57,7 @@ struct FileListPane: View {
                 ForEach(FileTree.rows(for: files, collapsed: collapsedForPane)) { row in
                     FileTreeRowView(row: row, collapsed: isCollapsed(row)) { toggle(row) }
                         .tag(row.id)
+                        .listRowSeparator(.hidden)
                 }
             }
             .listStyle(.plain)
