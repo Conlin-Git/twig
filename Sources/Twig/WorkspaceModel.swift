@@ -40,6 +40,24 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    /// 把标签从本窗口取出（拖到其他窗口），仓库状态原样保留。
+    func detach(_ id: UUID) -> RepositoryModel? {
+        guard let repo = repositories.first(where: { $0.id == id }) else { return nil }
+        close(id)
+        repo.isActive = false
+        return repo
+    }
+
+    /// 接收从其他窗口拖来的标签；同一仓库已打开时只切换到它。
+    func attach(_ repo: RepositoryModel) {
+        if let existing = repositories.first(where: { $0.info.root == repo.info.root }) {
+            select(existing.id)
+            return
+        }
+        repositories.append(repo)
+        select(repo.id)
+    }
+
     func closeOthers(_ id: UUID) {
         repositories.removeAll { $0.id != id }
         select(id)

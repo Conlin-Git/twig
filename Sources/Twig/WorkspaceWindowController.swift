@@ -173,6 +173,33 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     // MARK: - 打开仓库
 
+    /// 拖动标签到另一个窗口：仓库移入目标窗口成为标签，原窗口空了就关闭。
+    static func moveRepository(_ id: UUID, to target: WorkspaceModel) {
+        guard let source = all.first(where: { $0.workspace.repositories.contains { $0.id == id } }),
+              let destination = all.first(where: { $0.workspace === target }), source !== destination,
+              let repo = source.workspace.detach(id) else { return }
+        destination.workspace.attach(repo)
+        destination.window?.makeKeyAndOrderFront(nil)
+        if source.workspace.repositories.isEmpty { source.window?.close() }
+    }
+
+    /// 把标签拖到窗口外：仓库拆出为独立窗口，窗口顶部中间对准松开的位置。窗口里只有这一个仓库时不动。
+    static func tearOffRepository(_ id: UUID, at point: NSPoint) {
+        guard let source = all.first(where: { $0.workspace.repositories.contains { $0.id == id } }),
+              source.workspace.repositories.count > 1,
+              let repo = source.workspace.detach(id) else { return }
+        let controller = make()
+        controller.workspace.attach(repo)
+        if let window = controller.window {
+            var frame = window.frame
+            frame.origin = NSPoint(x: point.x - frame.width / 2, y: point.y - frame.height + 26)
+            let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) }
+            window.setFrame(fitted(frame, minSize: window.minSize, screen: screen), display: false)
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
     func add(_ infos: [RepositoryInfo]) {
         workspace.add(infos)
         Recents.add(infos.map(\.root.path))
