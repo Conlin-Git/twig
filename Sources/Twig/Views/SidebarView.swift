@@ -6,10 +6,21 @@ struct SidebarContainer: View {
     var onOpen: (String) -> Void = { _ in }
 
     var body: some View {
-        if let repo = workspace.selected {
-            SidebarView(repo: repo).id(repo.id)
-        } else {
+        if workspace.repositories.isEmpty {
             RepositoryManagerSidebar(onOpen: onOpen)
+        } else {
+            // 每个标签的侧边栏常驻，切换标签只切换显示：不重建列表，避免闪动和切换后点击落空，
+            // 各标签的分组展开状态也得以保留。
+            ZStack {
+                ForEach(workspace.repositories) { repo in
+                    let selected = repo.id == workspace.selectedID
+                    SidebarView(repo: repo)
+                        .opacity(selected ? 1 : 0)
+                        .zIndex(selected ? 1 : 0)
+                        .allowsHitTesting(selected)
+                        .accessibilityHidden(!selected)
+                }
+            }
         }
     }
 }
