@@ -17,6 +17,11 @@ enum Snapshot {
             select = arguments[selectIndex + 1]
             arguments.removeSubrange(selectIndex...(selectIndex + 1))
         }
+        var filter: String?
+        if let filterIndex = arguments.firstIndex(of: "--filter"), filterIndex + 1 < arguments.count {
+            filter = arguments[filterIndex + 1]
+            arguments.removeSubrange(filterIndex...(filterIndex + 1))
+        }
         AppDelegate.shared.quiet = true
         let targets = arguments.filter { !$0.hasPrefix("-") }
         let urls = targets.compactMap { $0.contains("://") ? URL(string: $0) : nil }
@@ -31,6 +36,10 @@ enum Snapshot {
             for controller in WorkspaceWindowController.all {
                 guard let repo = controller.workspace.selected else { continue }
                 if commits { repo.section = .commits }
+                if let filter, let ref = repo.branches.first(where: { $0.name == filter }) {
+                    repo.toggleFilter(ref)
+                    repo.sidebarSelection = ref.fullName
+                }
                 if let select {
                     repo.selectedChangeIDs = Set(repo.status.all.filter { $0.path.hasPrefix(select) }.prefix(1).map(\.id))
                 } else if !commits, let first = repo.status.all.first {
@@ -41,6 +50,9 @@ enum Snapshot {
             for (number, controller) in WorkspaceWindowController.all.enumerated() {
                 let tabs = controller.workspace.repositories.map { "\($0.info.title) [\($0.headBranch ?? "-")] \($0.directory.path)" }
                 print("window \(number + 1): \(tabs.count) tab(s)")
+                if let repo = controller.workspace.selected, !repo.filteredRefs.isEmpty {
+                    print("  filtered by: \(repo.filterLabels) commits=\(repo.commits.count) selected=\(repo.selectedCommit?.subject ?? "-")")
+                }
                 if let size = controller.window?.frame.size { print("  size: \(Int(size.width))x\(Int(size.height))") }
                 tabs.forEach { print("  - " + $0) }
                 guard let view = controller.window?.contentView?.superview,
