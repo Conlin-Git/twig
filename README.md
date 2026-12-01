@@ -14,6 +14,19 @@ Twig 是一个 Fork 风格的 macOS Git 客户端。它解决的问题是：外�
 
 本期支持的操作：查看改动、暂存/取消暂存、提交（含 Amend）、Fetch、Pull、Push、切换分支（双击本地分支、活动框下拉；双击远程分支会建立跟踪分支后检出）、合并（右键分支 › Merge into '当前分支'…，冲突时可选用一侧、在 Twig 内逐块合并或用外部工具，提示条可 Abort）。
 
+与 Fork 对齐的 git 操作（只做 Fork 有的，选项与 Fork 弹窗一致）：
+
+| 位置 | 操作 |
+| --- | --- |
+| 提交右键 | New Branch / New Tag、Rebase 到此处、交互式 Rebase（Pick/Edit/Reword/Squash/Fixup/Drop、上下移动）、Reset（Soft/Mixed/Hard）、Checkout Commit、Cherry-pick / Revert（合并提交选父提交、可不提交、-x、冲突预判）、Save as Patch、Compare to Local Changes、Copy Commit SHA（⌘C） |
+| 分支右键 | Checkout、Fast-Forward 到上游、Pull / Push、Merge / Rebase / 交互式 Rebase、New Branch / Tag、Tracking（设置/移除上游）、Rename、Delete（可同时删远程分支）、Copy Branch Name；远程分支另有 Pull into、Delete 远程分支 |
+| 远程 / 标签 / 储藏 | 远程：Fetch、Edit、Delete、Add New Remote；标签：Checkout、Push、Merge / Rebase、Delete（可同时删远程）；储藏：Save（Stage new files）、Apply（可应用后删除）、Rename、Delete |
+| 本地改动右键 | Open、Show in Finder、Stage / Unstage（All）、Discard Changes、Ignore（文件 / 同扩展名 / 自定义规则）、Stash 选中文件、Save as Patch、Copy Path |
+| Repository 菜单 | Fetch…（可 Fetch all remotes）、Quick Fetch / Pull / Push（按住 ⌥）、Pull（Stash and reapply）、Push（Push all tags、Force push）、Save Stash、New Branch、New Tag、Apply Patch |
+| 进行中的操作 | Rebase / Cherry-pick / Revert 冲突或 edit 停下时，提示条提供 Abort / Skip / Continue，冲突解决与合并共用 |
+
+所有 git 命令参数集中在 `TwigCore/Operations.swift`，`swift test` 会在临时仓库中逐条真实执行并核对结果。
+
 ## 开放接口
 
 ### URL Scheme（推荐）

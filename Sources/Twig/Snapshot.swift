@@ -1,7 +1,7 @@
 import AppKit
 import TwigCore
 
-/// 开发自检：`Twig --snapshot 输出前缀 [--commits] [--select 路径前缀] (twig://链接 | 仓库路径...)`
+/// 开发自检：`Twig --snapshot 输出前缀 [--commits] [--select 路径前缀] [--sheet 名称] (twig://链接 | 仓库路径...)`
 /// 走与外部打开相同的逻辑，加载后把每个窗口渲染为 `前缀-N.png`，并输出窗口/标签清单后退出。
 /// 自检模式不激活应用，窗口放在屏幕外（无需屏幕录制权限，也不打扰当前使用）。
 @MainActor
@@ -54,7 +54,7 @@ enum Snapshot {
             for controller in WorkspaceWindowController.all {
                 guard let repo = controller.workspace.selected else { continue }
                 if let mergeBranch, let ref = repo.branches.first(where: { $0.name == mergeBranch }) {
-                    await repo.merge(ref, type: .default)
+                    await repo.merge(repo.target(ref), type: .default)
                     if arguments.contains("--merge-exercise"), let file = repo.conflictedFiles.first {
                         await repo.resolve(file, using: .theirs)
                         print("  resolved \(file.path) with theirs: conflicts=\(repo.conflictedFiles.count) staged=\(repo.status.staged.map(\.path))")
@@ -79,8 +79,25 @@ enum Snapshot {
                 case "push": repo.sheet = .push
                 case "track": if let ref = repo.branches.first(where: \.isRemote) { repo.sheet = .checkoutRemote(ref) }
                 case "mergetool": if let file = repo.conflictedFiles.first { repo.sheet = .mergeTool(file) }
+                case "fetch": repo.sheet = .fetch
+                case "stash": repo.sheet = .saveStash([])
+                case "remote": repo.sheet = .remote(repo.remotes.first)
+                case "newbranch": if let target = repo.headTarget { repo.sheet = .newBranch(target) }
+                case "newtag": if let target = repo.headTarget { repo.sheet = .newTag(target) }
+                case "reset": if let commit = repo.commits.dropFirst().first { repo.sheet = .reset(commit) }
+                case "cherrypick": if let commit = repo.commits.first(where: { repo.currentBranchCommits?.contains($0.sha) == false }) {
+                    repo.sheet = .cherryPick(commit)
+                }
+                case "revert": if let commit = repo.commits.first(where: { $0.parents.count > 1 }) ?? repo.commits.first { repo.sheet = .revert(commit) }
+                case "irebase": if let commit = repo.commits.dropFirst(3).first { repo.sheet = .interactiveRebase(repo.target(commit)) }
+                case "compare": if let commit = repo.commits.dropFirst().first { repo.sheet = .compare(commit) }
+                case "applystash": if let stash = repo.stashes.first { repo.sheet = .applyStash(stash) }
+                case let name? where name.hasPrefix("rebase:"):
+                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(7) }) { repo.sheet = .rebase(repo.target(ref)) }
+                case let name? where name.hasPrefix("delete:"):
+                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(7) }) { repo.sheet = .deleteBranch(ref) }
                 case let name? where name.hasPrefix("merge:"):
-                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(6) }) { repo.sheet = .merge(ref) }
+                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(6) }) { repo.sheet = .merge(repo.target(ref)) }
                 default: break
                 }
                 if let select {

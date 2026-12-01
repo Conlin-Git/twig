@@ -62,9 +62,28 @@ struct RepositoryContentView: View {
             switch sheet {
             case .push: PushSheet(repo: repo)
             case .pull: PullSheet(repo: repo)
+            case .fetch: FetchSheet(repo: repo)
+            case .pushBranch(let ref): PushSheet(repo: repo, initialBranch: ref.name)
+            case .pullFrom(let ref): PullSheet(repo: repo, preset: ref)
             case .checkoutRemote(let ref): CheckoutRemoteSheet(repo: repo, ref: ref)
             case .merge(let ref): MergeSheet(repo: repo, ref: ref)
             case .mergeTool(let file): MergeToolSheet(repo: repo, file: file)
+            case .newBranch(let target): NewBranchSheet(repo: repo, target: target)
+            case .newTag(let target): NewTagSheet(repo: repo, target: target)
+            case .rebase(let target): RebaseSheet(repo: repo, target: target)
+            case .interactiveRebase(let target): InteractiveRebaseSheet(repo: repo, base: target)
+            case .reset(let commit): ResetSheet(repo: repo, commit: commit)
+            case .cherryPick(let commit): CherryPickSheet(repo: repo, commit: commit, revert: false)
+            case .revert(let commit): CherryPickSheet(repo: repo, commit: commit, revert: true)
+            case .compare(let commit): CompareSheet(repo: repo, commit: commit)
+            case .renameBranch(let ref): RenameBranchSheet(repo: repo, ref: ref)
+            case .deleteBranch(let ref): DeleteBranchSheet(repo: repo, ref: ref)
+            case .deleteTag(let tag): DeleteTagSheet(repo: repo, tag: tag)
+            case .saveStash(let files): SaveStashSheet(repo: repo, files: files)
+            case .applyStash(let stash): ApplyStashSheet(repo: repo, stash: stash)
+            case .renameStash(let stash): RenameStashSheet(repo: repo, stash: stash)
+            case .remote(let name): RemoteSheet(repo: repo, original: name)
+            case .ignore(let pattern): IgnoreSheet(repo: repo, initial: pattern)
             }
         }
         .sheet(item: $repo.failure) { failure in

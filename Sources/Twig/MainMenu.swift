@@ -40,9 +40,19 @@ enum MainMenu {
         item(view, "Toggle Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control])
 
         let repository = submenu(main, "Repository")
-        item(repository, "Fetch", #selector(WorkspaceWindowController.fetch(_:)), "f", [.command, .shift])
+        item(repository, "Fetch…", #selector(WorkspaceWindowController.fetch(_:)), "f", [.command, .shift])
+        alternate(repository, "Quick Fetch", #selector(WorkspaceWindowController.quickFetch(_:)), "f")
         item(repository, "Pull…", #selector(WorkspaceWindowController.pull(_:)), "l", [.command, .shift])
+        alternate(repository, "Quick Pull", #selector(WorkspaceWindowController.quickPull(_:)), "l")
         item(repository, "Push…", #selector(WorkspaceWindowController.push(_:)), "p", [.command, .shift])
+        alternate(repository, "Quick Push", #selector(WorkspaceWindowController.quickPush(_:)), "p")
+        repository.addItem(.separator())
+        item(repository, "Save Stash…", #selector(WorkspaceWindowController.saveStash(_:)), "h", [.command, .shift])
+        repository.addItem(.separator())
+        item(repository, "New Branch…", #selector(WorkspaceWindowController.newBranch(_:)), "b", [.command, .shift])
+        item(repository, "New Tag…", #selector(WorkspaceWindowController.newTag(_:)), "t", [.command, .shift])
+        repository.addItem(.separator())
+        item(repository, "Apply Patch…", #selector(WorkspaceWindowController.applyPatch(_:)), "")
         repository.addItem(.separator())
         item(repository, "Reveal in Finder", #selector(WorkspaceWindowController.revealInFinder(_:)), "")
 
@@ -70,6 +80,12 @@ enum MainMenu {
         holder.submenu = menu
         main.addItem(holder)
         return menu
+    }
+
+    /// 按住 ⌥ 时替换上一项显示（Fork 的 Quick Fetch / Pull / Push）。
+    private static func alternate(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String) {
+        let item = item(menu, title, action, key, [.command, .shift, .option])
+        item.isAlternate = true
     }
 
     @discardableResult

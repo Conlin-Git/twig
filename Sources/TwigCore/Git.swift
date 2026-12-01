@@ -104,12 +104,14 @@ public enum Git {
     /// 在后台线程执行 git；`readOnly` 的查询不抢 index.lock，避免与用户终端里的 git 冲突。
     @discardableResult
     public static func run(_ arguments: [String], in directory: URL, input: String? = nil,
-                           readOnly: Bool = false, allowedStatus: Set<Int32> = [0]) async throws -> GitOutput {
+                           readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
+                           environment extra: [String: String] = [:]) async throws -> GitOutput {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     continuation.resume(returning: try runSync(arguments, in: directory, input: input,
-                                                               readOnly: readOnly, allowedStatus: allowedStatus))
+                                                               readOnly: readOnly, allowedStatus: allowedStatus,
+                                                               environment: extra))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -118,13 +120,15 @@ public enum Git {
     }
 
     public static func runSync(_ arguments: [String], in directory: URL, input: String? = nil,
-                               readOnly: Bool = false, allowedStatus: Set<Int32> = [0]) throws -> GitOutput {
+                               readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
+                               environment extra: [String: String] = [:]) throws -> GitOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["-c", "core.quotepath=false", "-c", "color.ui=false"] + arguments
         process.currentDirectoryURL = directory
         var environment = ShellEnvironment.shared
         if readOnly { environment["GIT_OPTIONAL_LOCKS"] = "0" }
+        environment.merge(extra) { _, new in new }
         process.environment = environment
         let output = Pipe(), error = Pipe()
         process.standardOutput = output
