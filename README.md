@@ -71,6 +71,11 @@ swift test                    # 解析、提交图、打开请求与 git 往返�
 ./scripts/release.sh [说明文件]   # 不传说明文件时由 GitHub 自动生成
 ```
 
+每个 Release 附带两个文件：`Twig-<版本>.zip` 供应用内更新，`Twig.dmg` 供手动安装。DMG 文件名固定，最新版下载链接始终是：
+
+https://github.com/Conlin-Git/twig/releases/latest/download/Twig.dmg
+
+
 
 ### 自检模式
 
