@@ -111,6 +111,9 @@ final class TwigCoreTests: XCTestCase {
         XCTAssertEqual(visible.map(\.sha), ["m2", "t", "m1", "y1", "base"])
         XCTAssertEqual(visible.first?.parents, ["m1"])
         XCTAssertEqual(CommitGraph.layout(visible).rows.first?.after, ["m1"])
+        XCTAssertEqual(MergeCollapse.reachable(from: "m1", in: commits), ["m1", "base", "y1"])
+        XCTAssertEqual(MergeCollapse.reachable(from: "t", in: commits), ["t", "y1", "base"])
+        XCTAssertEqual(MergeCollapse.reachable(from: "missing", in: commits), [])
     }
 
     func testFileTree() {

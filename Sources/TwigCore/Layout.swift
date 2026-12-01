@@ -82,6 +82,20 @@ public enum MergeCollapse {
         return hidden
     }
 
+    /// 已加载提交中，从 `tip`（如 HEAD）沿父提交可到达的全部提交，包括 `tip` 本身。
+    public static func reachable(from tip: String, in commits: [Commit]) -> Set<String> {
+        var parents: [String: [String]] = [:]
+        for commit in commits { parents[commit.sha] = commit.parents }
+        guard parents[tip] != nil else { return [] }
+        var seen = Set<String>()
+        var stack = [tip]
+        while let sha = stack.popLast() {
+            guard parents[sha] != nil, seen.insert(sha).inserted else { continue }
+            stack += parents[sha] ?? []
+        }
+        return seen
+    }
+
     /// 去掉隐藏提交后的列表；指向隐藏提交的父提交从图中断开，折叠的合并因此不再画出被合并分支的线。
     public static func visible(_ commits: [Commit], hiding hidden: Set<String>) -> [Commit] {
         guard !hidden.isEmpty else { return commits }

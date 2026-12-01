@@ -53,6 +53,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     /// 已折叠的合并提交。
     @Published private(set) var collapsedMerges: Set<String> = []
     private var loadedCommits: [Commit] = []
+    /// 当前分支（HEAD）可到达的提交；HEAD 不在已加载提交中时为 nil，此时全部按本分支显示。
+    @Published private(set) var currentBranchCommits: Set<String>?
     @Published private(set) var graph: [GraphRow] = []
     @Published private(set) var graphWidth = 1
     @Published var selectedCommitSHA: String? { didSet { if oldValue != selectedCommitSHA { reloadCommitDetail() } } }
@@ -178,13 +180,16 @@ final class RepositoryModel: ObservableObject, Identifiable {
     /// 按折叠状态得到可见提交并重新排布提交图。
     private func applyCollapse() async {
         let all = loadedCommits, collapsed = collapsedMerges, head: Set<String> = headSHA.map { [$0] } ?? []
-        let (visible, layout) = await Task.detached(priority: .userInitiated) { () -> ([Commit], (rows: [GraphRow], width: Int)) in
+        let headSHA = headSHA
+        let (visible, layout, onBranch) = await Task.detached(priority: .userInitiated) { () -> ([Commit], (rows: [GraphRow], width: Int), Set<String>?) in
             let hidden = MergeCollapse.hiddenCommits(in: all, collapsed: collapsed, protected: head)
             let shown = MergeCollapse.visible(all, hiding: hidden)
-            return (all.filter { !hidden.contains($0.sha) }, CommitGraph.layout(shown))
+            let reachable = headSHA.map { MergeCollapse.reachable(from: $0, in: all) } ?? []
+            return (all.filter { !hidden.contains($0.sha) }, CommitGraph.layout(shown), reachable.isEmpty ? nil : reachable)
         }.value
         guard all == loadedCommits, collapsed == collapsedMerges else { return }
         commits = visible
+        currentBranchCommits = onBranch
         graph = layout.rows
         graphWidth = layout.width
         if selectedCommitSHA == nil || !visible.contains(where: { $0.sha == selectedCommitSHA }) {
