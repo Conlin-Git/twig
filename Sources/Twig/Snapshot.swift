@@ -27,6 +27,11 @@ enum Snapshot {
             collapse = arguments[collapseIndex + 1]
             arguments.removeSubrange(collapseIndex...(collapseIndex + 1))
         }
+        var sheet: String?
+        if let sheetIndex = arguments.firstIndex(of: "--sheet"), sheetIndex + 1 < arguments.count {
+            sheet = arguments[sheetIndex + 1]
+            arguments.removeSubrange(sheetIndex...(sheetIndex + 1))
+        }
         AppDelegate.shared.quiet = true
         let targets = arguments.filter { !$0.hasPrefix("-") }
         let urls = targets.compactMap { $0.contains("://") ? URL(string: $0) : nil }
@@ -48,6 +53,12 @@ enum Snapshot {
                 if let filter, let ref = repo.branches.first(where: { $0.name == filter }) {
                     repo.toggleFilter(ref)
                     repo.sidebarSelection = ref.fullName
+                }
+                switch sheet {
+                case "pull": repo.sheet = .pull
+                case "push": repo.sheet = .push
+                case "track": if let ref = repo.branches.first(where: \.isRemote) { repo.sheet = .checkoutRemote(ref) }
+                default: break
                 }
                 if let select {
                     repo.selectedChangeIDs = Set(repo.status.all.filter { $0.path.hasPrefix(select) }.prefix(1).map(\.id))
@@ -71,8 +82,16 @@ enum Snapshot {
                       let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
                 view.cacheDisplay(in: view.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(output)-\(number + 1).png"))
+                if let sheetView = controller.window?.attachedSheet?.contentView?.superview,
+                   let sheetRep = sheetView.bitmapImageRepForCachingDisplay(in: sheetView.bounds) {
+                    sheetView.cacheDisplay(in: sheetView.bounds, to: sheetRep)
+                    try? sheetRep.representation(using: .png, properties: [:])?
+                        .write(to: URL(fileURLWithPath: "\(output)-\(number + 1)-sheet.png"))
+                }
             }
             fflush(stdout)
+            // 有弹窗时 terminate 会被挂起的 sheet 拦住，直接退出。
+            if sheet != nil { exit(0) }
             NSApp.terminate(nil)
         }
         return true

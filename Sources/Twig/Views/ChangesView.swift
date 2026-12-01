@@ -60,7 +60,8 @@ struct FileListPane: View {
                         .listRowSeparator(.hidden)
                 }
             }
-            .listStyle(.plain)
+            // Fork 的文件列表选中项是内缩的圆角块。
+            .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .contextMenu(forSelectionType: String.self) { ids in
                 let targets = files.filter { ids.contains($0.id) }
@@ -145,30 +146,24 @@ struct CommitComposer: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        // Fork 的提交区：一个细边框框住单行的 Commit subject 和 Description（随内容增高），下方 Amend 与 Commit。
+        VStack(spacing: 8) {
             VStack(spacing: 0) {
                 TextField("Commit subject", text: $repo.commitSubject)
                     .textFieldStyle(.plain)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 6)
+                    .frame(height: 22)
                 Divider()
-                ZStack(alignment: .topLeading) {
-                    if repo.commitDescription.isEmpty {
-                        Text("Description")
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                    }
-                    TextEditor(text: $repo.commitDescription)
-                        .scrollContentBackground(.hidden)
-                        .padding(.horizontal, 3)
-                        .padding(.vertical, 4)
-                }
-                .frame(height: 64)
+                TextField("Description", text: $repo.commitDescription, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...8)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .frame(minHeight: 21)
             }
-            .font(.system(size: 13))
+            .font(.system(size: 12))
             .background(Color(nsColor: .textBackgroundColor))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(nsColor: .separatorColor)))
+            .overlay(Rectangle().stroke(Color.primary.opacity(0.35), lineWidth: 1))
 
             HStack {
                 Toggle("Amend", isOn: $repo.amend)
@@ -177,9 +172,11 @@ struct CommitComposer: View {
                 Button(repo.amend ? "Amend" : "Commit") { Task { await repo.commit() } }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canCommit)
-                    .controlSize(.large)
+                    .frame(minWidth: 72)
             }
         }
-        .padding(12)
+        .padding(.horizontal, 17)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
     }
 }

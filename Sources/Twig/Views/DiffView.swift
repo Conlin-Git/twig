@@ -28,13 +28,18 @@ struct DiffView: View {
 
     var body: some View {
         if lines.isEmpty {
-            Text(placeholder)
-                .foregroundStyle(.secondary)
+            // Fork 在没有可显示的 diff 时只显示一个灰色的应用标志。
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 112, height: 112)
+                .saturation(0)
+                .opacity(0.25)
+                .help(placeholder)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .textBackgroundColor))
         } else {
             let maxNumber = lines.reduce(0) { max($0, $1.oldNumber ?? 0, $1.newNumber ?? 0) }
-            let gutter = CGFloat(max(3, String(maxNumber).count)) * 7.5 + 10
+            let gutter = CGFloat(max(3, String(maxNumber).count)) * 6.5 + 8
             GeometryReader { geometry in
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -57,16 +62,20 @@ private struct DiffLineRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Text(line.oldNumber.map(String.init) ?? "")
-                .frame(width: gutter, alignment: .trailing)
-                .foregroundStyle(.secondary)
-            Text(line.newNumber.map(String.init) ?? "")
-                .frame(width: gutter, alignment: .trailing)
-                .foregroundStyle(.secondary)
+            // Fork：行号字号更小、灰色，行号栏与内容之间有一条细分隔线；每行 17pt。
+            Group {
+                Text(line.oldNumber.map(String.init) ?? "")
+                    .frame(width: gutter, alignment: .trailing)
+                Text(line.newNumber.map(String.init) ?? "")
+                    .frame(width: gutter, alignment: .trailing)
+            }
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1, height: 17).padding(.leading, 6)
             content
-                .padding(.leading, 10)
+                .padding(.leading, 4)
                 .padding(.trailing, 16)
-                .frame(minWidth: max(0, minWidth - gutter * 2), minHeight: 20, alignment: .leading)
+                .frame(minWidth: max(0, minWidth - gutter * 2 - 7), minHeight: 17, alignment: .leading)
                 .background(background)
         }
         .font(.system(size: 12, design: .monospaced))

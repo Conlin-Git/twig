@@ -82,6 +82,6 @@ https://github.com/Conlin-Git/twig/releases/latest/download/Twig.dmg
 不需要屏幕录制权限，不激活应用，窗口放在屏幕外：
 
 ```bash
-Twig --snapshot /tmp/shot [--commits] [--select 路径前缀] ("twig://open?..." | 仓库路径...)
+Twig --snapshot /tmp/shot [--commits] [--select 路径前缀] [--sheet pull|push|track] ("twig://open?..." | 仓库路径...)
 Twig --snapshot /tmp/shot --exercise <仓库>   # 依次执行暂存、提交、推送、检出、切换分支（会真实修改该仓库）
 ```

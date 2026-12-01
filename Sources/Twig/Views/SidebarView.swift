@@ -23,7 +23,7 @@ struct SidebarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(repo.info.title)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .bold))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
@@ -46,17 +46,24 @@ struct SidebarView: View {
             .padding(.top, 6)
             .padding(.bottom, 6)
 
-            VStack(spacing: 2) {
+            VStack(spacing: 0) {
                 navigationRow("Local Changes" + (repo.status.changedPathCount > 0 ? " (\(repo.status.changedPathCount))" : ""),
-                              icon: "doc.badge.plus", section: .changes)
-                navigationRow("All Commits", icon: "list.bullet.rectangle", section: .commits)
+                              section: .changes) {
+                    // Fork 的图标：叠放的文档上带 ±。
+                    ZStack {
+                        Image(systemName: "doc.on.doc")
+                        Image(systemName: "plusminus").font(.system(size: 6, weight: .bold)).offset(x: -1.5, y: 1.5)
+                    }
+                }
+                navigationRow("All Commits", section: .commits) { Image(systemName: "tray.full.fill") }
             }
             .padding(.horizontal, 8)
 
             Divider().padding(.top, 10)
 
+            // Fork 的过滤框：高 20pt、12pt 字体、细边框。
             HStack(spacing: 4) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 TextField("Filter", text: $repo.branchFilter)
                     .textFieldStyle(.plain)
                 if !repo.branchFilter.isEmpty {
@@ -65,33 +72,35 @@ struct SidebarView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .font(.system(size: 13))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
-            .padding(.horizontal, 10)
+            .font(.system(size: 12))
+            .padding(.horizontal, 6)
+            .frame(height: 20)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
             refList
         }
     }
 
-    private func navigationRow(_ title: String, icon: String, section: RepositoryModel.Section) -> some View {
+    /// 与 Fork 一致：选中项是灰色圆角底，文字不反白。
+    private func navigationRow<Icon: View>(_ title: String, section: RepositoryModel.Section,
+                                           @ViewBuilder icon: () -> Icon) -> some View {
         let selected = repo.section == section
         return Button {
             repo.section = section
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: icon).frame(width: 18)
+                icon().font(.system(size: 13)).frame(width: 18)
                 Text(title)
                 Spacer()
             }
             .font(.system(size: 13))
-            .foregroundStyle(selected ? Color.white : Color.primary)
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor : Color.clear))
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.primary.opacity(0.12) : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -100,24 +109,27 @@ struct SidebarView: View {
     private var refList: some View {
         let filter = repo.branchFilter.trimmingCharacters(in: .whitespaces)
         return List(selection: Binding(get: { repo.sidebarSelection }, set: select)) {
+            // 与 Fork 一致：分组标题是加粗的普通行，展开箭头在左侧。
             if filter.isEmpty {
-                Section(isExpanded: $branchesExpanded) {
+                DisclosureGroup(isExpanded: $branchesExpanded) {
                     ForEach(BranchTree.local(repo.branches)) { BranchNodeView(node: $0, repo: repo) }
-                } header: { Text("Branches") }
-                Section(isExpanded: $remotesExpanded) {
+                } label: { groupTitle("Branches") }
+                DisclosureGroup(isExpanded: $remotesExpanded) {
                     ForEach(BranchTree.remotes(repo.branches, remotes: repo.remotes)) { BranchNodeView(node: $0, repo: repo) }
-                } header: { Text("Remotes") }
+                } label: { groupTitle("Remotes") }
             } else {
                 let matches = repo.branches.filter { $0.name.localizedCaseInsensitiveContains(filter) }
-                Section("Branches") {
+                DisclosureGroup(isExpanded: $branchesExpanded) {
                     ForEach(matches.filter { !$0.isRemote }) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
-                }
-                Section("Remotes") {
+                } label: { groupTitle("Branches") }
+                DisclosureGroup(isExpanded: $remotesExpanded) {
                     ForEach(matches.filter(\.isRemote)) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
-                }
+                } label: { groupTitle("Remotes") }
             }
         }
         .listStyle(.sidebar)
+        .environment(\.sidebarRowSize, .small)
+        .font(.system(size: 13))
         .contextMenu(forSelectionType: String.self) { ids in
             if let ref = ref(ids.first) {
                 Button(ref.isRemote ? "Checkout \(ref.name)…" : "Checkout \(ref.name)") { Task { await repo.checkout(ref) } }
@@ -136,6 +148,10 @@ struct SidebarView: View {
         } primaryAction: { ids in
             if let ref = ref(ids.first) { Task { await repo.checkout(ref) } }
         }
+    }
+
+    private func groupTitle(_ title: String) -> some View {
+        Text(title).font(.system(size: 13, weight: .bold)).foregroundStyle(.primary)
     }
 
     private func ref(_ id: String?) -> BranchRef? {
@@ -163,8 +179,15 @@ private struct BranchNodeView: View {
             )) {
                 ForEach(children) { BranchNodeView(node: $0, repo: repo) }
             } label: {
-                Label(node.name, systemImage: node.isRemoteRoot ? "cloud" : "folder")
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    if node.isRemoteRoot {
+                        RemoteGlyph(size: 13).frame(width: 18)
+                    } else {
+                        Image(systemName: "folder").font(.system(size: 12)).frame(width: 18)
+                    }
+                    Text(node.name).lineLimit(1)
+                }
+                .foregroundStyle(.primary)
             }
         } else if let ref = node.ref {
             BranchRow(ref: ref, title: node.name, repo: repo).tag(ref.fullName)
@@ -181,35 +204,40 @@ private struct BranchRow: View {
     var body: some View {
         let filtered = repo.isFiltered(ref)
         HStack(spacing: 6) {
-            Image(systemName: ref.isHead ? "checkmark" : "arrow.triangle.branch")
-                .font(.system(size: 11, weight: ref.isHead ? .bold : .regular))
-                .foregroundStyle(ref.isHead ? Color.primary : Color.secondary)
-                .frame(width: 16)
+            Group {
+                if ref.isHead {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+                } else {
+                    BranchGlyph(size: 13)
+                }
+            }
+            .foregroundStyle(ref.isHead ? Color.primary : Color.secondary)
+            .frame(width: 18)
             Text(title)
-                .fontWeight(ref.isHead ? .semibold : .regular)
+                .fontWeight(ref.isHead ? .bold : .regular)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
             Spacer(minLength: 4)
-            // 与 Fork 一致：悬停或已过滤时，右侧的 ahead/behind 换成过滤按钮。
+            if ref.ahead > 0 { Text("\(ref.ahead)↑") }
+            if ref.behind > 0 { Text("\(ref.behind)↓") }
+            if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
+            // 与 Fork 一致：ahead/behind 保留，悬停时在其后出现过滤按钮；已过滤时一直显示蓝色漏斗。
             if hovering || filtered {
                 Button { repo.toggleFilter(ref) } label: {
                     FunnelShape()
-                        .stroke(filtered ? Color.accentColor : Color.secondary,
-                                style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
-                        .background(FunnelShape().fill(filtered ? Color.accentColor.opacity(0.25) : .clear))
-                        .frame(width: 11, height: 12)
-                        .frame(width: 18, height: 18)
+                        .stroke(filtered ? Color.accentColor : Color.primary,
+                                style: StrokeStyle(lineWidth: 1.1, lineJoin: .round))
+                        .frame(width: 10, height: 11)
+                        .frame(width: 16, height: 18)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(filtered ? "Remove from filter" : "Filter commits by this branch")
-            } else {
-                if ref.ahead > 0 { Text("\(ref.ahead)↑").foregroundStyle(.secondary) }
-                if ref.behind > 0 { Text("\(ref.behind)↓").foregroundStyle(.secondary) }
-                if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
             }
         }
         .font(.system(size: 13))
+        // 显式用主色：侧边栏列表在窗口非活跃时会把可选行灰显，Fork 不会。
+        .foregroundStyle(.primary)
         .help(ref.name)
         .onHover { hovering = $0 }
     }
