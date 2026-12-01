@@ -42,6 +42,6 @@ if $INSTALL; then
     "$LSREGISTER" -f "$DEST"
     "$LSREGISTER" -u "$APP" >/dev/null 2>&1 || true
     rm -rf "$APP"
-    echo "已安装到 $DEST，并注册 twig:// 链接。"
+    echo "已安装到 ${DEST}，并注册 twig:// 链接。"
     echo "命令行（可选）：ln -sf \"$DEST/Contents/Resources/twig\" /usr/local/bin/twig"
 fi
