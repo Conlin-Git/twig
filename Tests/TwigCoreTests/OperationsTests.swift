@@ -1,0 +1,584 @@
+import XCTest
+@testable import TwigCore
+
+/// 每个 GitCommand 都在临时仓库里真实执行，核对 git 的结果。
+final class OperationsTests: XCTestCase {
+    private var directories: [URL] = []
+
+    override func tearDown() {
+        for directory in directories { try? FileManager.default.removeItem(at: directory) }
+        directories = []
+    }
+
+    private func makeDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("twig-op-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        directories.append(url)
+        return url
+    }
+
+    private func makeRepo() async throws -> URL {
+        let url = try makeDirectory()
+        try await git(["init", "-q", "-b", "main"], url)
+        for (key, value) in [("user.name", "T"), ("user.email", "t@t"), ("commit.gpgsign", "false"),
+                             ("tag.gpgsign", "false"), ("core.hooksPath", "/dev/null")] {
+            try await git(["config", key, value], url)
+        }
+        return url
+    }
+
+    @discardableResult
+    private func git(_ arguments: [String], _ directory: URL, input: String? = nil, allowed: Set<Int32> = [0],
+                     environment: [String: String] = [:]) async throws -> String {
+        try await Git.run(arguments, in: directory, input: input, allowedStatus: allowed, environment: environment).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func write(_ text: String, _ name: String, _ directory: URL) throws {
+        let url = directory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func read(_ name: String, _ directory: URL) -> String? {
+        try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8)
+    }
+
+    @discardableResult
+    private func commit(_ file: String, _ text: String, _ message: String, _ directory: URL) async throws -> String {
+        try write(text, file, directory)
+        try await git(["add", "-A"], directory)
+        try await git(["commit", "-q", "-m", message], directory)
+        return try await git(["rev-parse", "HEAD"], directory)
+    }
+
+    private func status(_ directory: URL) async throws -> WorkingStatus {
+        StatusParser.parse(try await Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], in: directory).data)
+    }
+
+    private func subjects(_ directory: URL, _ range: String = "HEAD") async throws -> [String] {
+        try await git(["log", "--format=%s", range], directory).split(separator: "\n").map(String.init)
+    }
+
+    // MARK: - 分支
+
+    func testBranchLifecycle() async throws {
+        let repo = try await makeRepo()
+        let first = try await commit("a.txt", "1\n", "one", repo)
+        try await commit("a.txt", "2\n", "two", repo)
+
+        try await git(GitCommand.createBranch("feature/x", at: first, checkout: false), repo)
+        let v1 = try await git(["rev-parse", "feature/x"], repo)
+        XCTAssertEqual(v1, first)
+        let v2 = try await git(["branch", "--show-current"], repo)
+        XCTAssertEqual(v2, "main")
+
+        try await git(GitCommand.createBranch("feature/y", at: first, checkout: true), repo)
+        let v3 = try await git(["branch", "--show-current"], repo)
+        XCTAssertEqual(v3, "feature/y")
+
+        try await git(GitCommand.renameBranch("feature/x", to: "feature/z"), repo)
+        let v4 = try await git(["rev-parse", "feature/z"], repo)
+        XCTAssertEqual(v4, first)
+
+        try await git(["switch", "-q", "main"], repo)
+        // feature/y 已并入 main（指向祖先），-d 可以删除。
+        try await git(GitCommand.deleteBranch("feature/y", force: false), repo)
+        // 未合并的分支 -d 失败，-D 才能删。
+        try await git(["switch", "-q", "-c", "lost", first], repo)
+        try await commit("b.txt", "x\n", "lost work", repo)
+        try await git(["switch", "-q", "main"], repo)
+        do {
+            try await git(GitCommand.deleteBranch("lost", force: false), repo)
+            XCTFail("unmerged branch must not be deleted with -d")
+        } catch let error as GitError {
+            XCTAssertTrue(error.output.contains("not fully merged"), error.output)
+        }
+        try await git(GitCommand.deleteBranch("lost", force: true), repo)
+        let v5 = try await git(["branch", "--list", "lost"], repo)
+        XCTAssertEqual(v5, "")
+    }
+
+    func testCheckoutDetached() async throws {
+        let repo = try await makeRepo()
+        let first = try await commit("a.txt", "1\n", "one", repo)
+        try await commit("a.txt", "2\n", "two", repo)
+        try await git(GitCommand.checkoutDetached(first), repo)
+        let v6 = try await git(["rev-parse", "HEAD"], repo)
+        XCTAssertEqual(v6, first)
+        let v7 = try await git(["symbolic-ref", "-q", "HEAD"], repo, allowed: [0, 1])
+        XCTAssertEqual(v7, "")
+    }
+
+    // MARK: - 远程、推送、上游、快进、标签
+
+    func testRemoteOperations() async throws {
+        let bare = try makeDirectory()
+        try await git(["init", "-q", "--bare", "-b", "main"], bare)
+        let repo = try await makeRepo()
+        try await commit("a.txt", "1\n", "one", repo)
+
+        try await git(GitCommand.addRemote("up", url: bare.path), repo)
+        try await git(GitCommand.renameRemote("up", to: "origin"), repo)
+        let v8 = try await git(["remote"], repo)
+        XCTAssertEqual(v8, "origin")
+        try await git(GitCommand.setRemoteURL("origin", url: bare.path + "/"), repo)
+        let v9 = try await git(["remote", "get-url", "origin"], repo)
+        XCTAssertEqual(v9, bare.path + "/")
+
+        try await git(GitCommand.push(local: "main", remote: "origin", remoteBranch: "main", setUpstream: true,
+                                      force: false, tags: false), repo)
+        let v10 = try await git(["rev-parse", "--abbrev-ref", "main@{upstream}"], repo)
+        XCTAssertEqual(v10, "origin/main")
+
+        // Tracking：移除与设置上游。
+        try await git(GitCommand.unsetUpstream("main"), repo)
+        let v11 = try await git(["for-each-ref", "--format=%(upstream:short)", "refs/heads/main"], repo)
+        XCTAssertEqual(v11, "")
+        try await git(GitCommand.setUpstream("main", to: "origin/main"), repo)
+        let v12 = try await git(["for-each-ref", "--format=%(upstream:short)", "refs/heads/main"], repo)
+        XCTAssertEqual(v12, "origin/main")
+
+        // 第二个克隆推进远程，之后在 repo 中 fetch + fast-forward。
+        let other = try makeDirectory()
+        try await git(["clone", "-q", bare.path, other.path], other.deletingLastPathComponent())
+        try await git(["config", "user.name", "O"], other)
+        try await git(["config", "user.email", "o@o"], other)
+        let remoteTip = try await commit("a.txt", "2\n", "two", other)
+        try await git(["push", "-q", "origin", "main"], other)
+
+        try await git(GitCommand.fetch(remote: "origin"), repo)
+        try await git(GitCommand.fastForwardHead(to: "origin/main"), repo)
+        let v13 = try await git(["rev-parse", "main"], repo)
+        XCTAssertEqual(v13, remoteTip)
+
+        // 非当前分支快进。
+        try await git(["branch", "side", "main~1"], repo)
+        try await git(GitCommand.fastForward("side", toRemoteRef: "refs/remotes/origin/main"), repo)
+        let v14 = try await git(["rev-parse", "side"], repo)
+        XCTAssertEqual(v14, remoteTip)
+        // 分叉时拒绝。
+        try await git(["switch", "-q", "-c", "diverged", "main~1"], repo)
+        try await commit("c.txt", "c\n", "diverge", repo)
+        try await git(["switch", "-q", "main"], repo)
+        do {
+            try await git(GitCommand.fastForward("diverged", toRemoteRef: "refs/remotes/origin/main"), repo)
+            XCTFail("non fast-forward must be rejected")
+        } catch is GitError {}
+
+        // 推送新分支、删除远程分支。
+        try await git(GitCommand.push(local: "side", remote: "origin", remoteBranch: "feature/side", setUpstream: false,
+                                      force: false, tags: false), repo)
+        let v15 = try await git(["rev-parse", "refs/heads/feature/side"], bare)
+        XCTAssertEqual(v15, remoteTip)
+        try await git(GitCommand.deleteRemoteBranch(remote: "origin", branch: "feature/side"), repo)
+        let v16 = try await git(["for-each-ref", "refs/heads/feature"], bare)
+        XCTAssertEqual(v16, "")
+
+        // Force push（--force-with-lease）：本地改写后强推成功。
+        try await git(["reset", "-q", "--hard", "main~1"], repo)
+        let rewritten = try await commit("d.txt", "d\n", "rewritten", repo)
+        do {
+            try await git(GitCommand.push(local: "main", remote: "origin", remoteBranch: "main", setUpstream: false,
+                                          force: false, tags: false), repo)
+            XCTFail("non fast-forward push must be rejected without force")
+        } catch is GitError {}
+        try await git(GitCommand.push(local: "main", remote: "origin", remoteBranch: "main", setUpstream: false,
+                                      force: true, tags: false), repo)
+        let v17 = try await git(["rev-parse", "main"], bare)
+        XCTAssertEqual(v17, rewritten)
+
+        // 标签：轻量 / 附注、Push all tags、推送单个、删除远程标签。
+        try await git(GitCommand.createTag("v1", at: "HEAD", annotated: false), repo)
+        try await git(GitCommand.createTag("v2", at: "HEAD~1", annotated: true), repo, input: "Release 2\n\nnotes")
+        let tags = TagParser.parse(try await git(["for-each-ref", "--format=" + TagParser.format, "refs/tags"], repo))
+        XCTAssertEqual(tags.map(\.name), ["v1", "v2"])
+        XCTAssertEqual(tags[0].sha, rewritten)
+        XCTAssertFalse(tags[0].annotated)
+        XCTAssertTrue(tags[1].annotated)
+        XCTAssertEqual(tags[1].subject, "Release 2")
+        let parentSHA = try await git(["rev-parse", "HEAD~1"], repo)
+        XCTAssertEqual(tags[1].sha, parentSHA)
+
+        try await git(GitCommand.pushTag("v1", remote: "origin"), repo)
+        let v18 = try await git(["tag"], bare)
+        XCTAssertEqual(v18, "v1")
+        try await git(GitCommand.push(local: "main", remote: "origin", remoteBranch: "main", setUpstream: false,
+                                      force: false, tags: true), repo)
+        let v19 = try await git(["tag"], bare)
+        XCTAssertEqual(v19, "v1\nv2")
+        try await git(GitCommand.deleteRemoteTag("v2", remote: "origin"), repo)
+        try await git(GitCommand.deleteTag("v2"), repo)
+        let v20 = try await git(["tag"], bare)
+        XCTAssertEqual(v20, "v1")
+        let v21 = try await git(["tag"], repo)
+        XCTAssertEqual(v21, "v1")
+
+        try await git(GitCommand.removeRemote("origin"), repo)
+        let v22 = try await git(["remote"], repo)
+        XCTAssertEqual(v22, "")
+    }
+
+    func testPullOptions() async throws {
+        let bare = try makeDirectory()
+        try await git(["init", "-q", "--bare", "-b", "main"], bare)
+        let repo = try await makeRepo()
+        try await commit("a.txt", "1\n", "one", repo)
+        try await git(["remote", "add", "origin", bare.path], repo)
+        try await git(["push", "-q", "-u", "origin", "main"], repo)
+        let other = try makeDirectory()
+        try await git(["clone", "-q", bare.path, other.path], other.deletingLastPathComponent())
+        try await git(["config", "user.name", "O"], other)
+        try await git(["config", "user.email", "o@o"], other)
+        try await commit("b.txt", "b\n", "remote change", other)
+        try await git(["push", "-q", "origin", "main"], other)
+
+        // 本地有提交 + 未提交改动：Rebase instead of merge + Stash and reapply local changes。
+        try await commit("c.txt", "c\n", "local change", repo)
+        try write("1\ndirty\n", "a.txt", repo)
+        try await git(GitCommand.pull(remote: "origin", branch: "main", rebase: true, autostash: true), repo)
+        let v23 = try await subjects(repo)
+        XCTAssertEqual(v23, ["local change", "remote change", "one"])
+        XCTAssertEqual(read("a.txt", repo), "1\ndirty\n")
+        let v24 = try await git(["rev-list", "--merges", "--count", "HEAD"], repo)
+        XCTAssertEqual(v24, "0")
+    }
+
+    // MARK: - 提交操作
+
+    func testResetModes() async throws {
+        let repo = try await makeRepo()
+        let first = try await commit("a.txt", "1\n", "one", repo)
+        try await commit("a.txt", "2\n", "two", repo)
+        let third = try await commit("a.txt", "3\n", "three", repo)
+
+        try await git(GitCommand.reset(.soft, to: first), repo)
+        var current = try await status(repo)
+        XCTAssertEqual(current.staged.map(\.path), ["a.txt"])
+        XCTAssertTrue(current.unstaged.isEmpty)
+
+        try await git(["reset", "-q", "--hard", third], repo)
+        try await git(GitCommand.reset(.mixed, to: first), repo)
+        current = try await status(repo)
+        XCTAssertTrue(current.staged.isEmpty)
+        XCTAssertEqual(current.unstaged.map(\.path), ["a.txt"])
+        XCTAssertEqual(read("a.txt", repo), "3\n")
+
+        try await git(GitCommand.reset(.hard, to: first), repo)
+        let v25 = try await status(repo)
+        XCTAssertEqual(v25, WorkingStatus())
+        XCTAssertEqual(read("a.txt", repo), "1\n")
+    }
+
+    func testCherryPickAndRevert() async throws {
+        let repo = try await makeRepo()
+        let baseSHA = try await commit("a.txt", "base\n", "base", repo)
+        try await git(["switch", "-q", "-c", "feature"], repo)
+        let pick = try await commit("f.txt", "feature\n", "feature work", repo)
+        try await git(["switch", "-q", "main"], repo)
+
+        let v26 = try await Git.run(GitCommand.mergeTreeCheck(base: pick + "^", theirs: pick), in: repo,
+                                         allowedStatus: [0, 1]).status
+        XCTAssertEqual(v26, 0)
+        try await git(GitCommand.cherryPick(pick, mainline: nil, commit: true, appendOrigin: true), repo)
+        XCTAssertEqual(read("f.txt", repo), "feature\n")
+        let message = try await git(["log", "-1", "--format=%B"], repo)
+        XCTAssertTrue(message.contains("(cherry picked from commit \(pick))"), message)
+
+        // Commit the changes 取消：只改工作区和暂存区。
+        try await git(["reset", "-q", "--hard", "HEAD~1"], repo)
+        try await git(GitCommand.cherryPick(pick, mainline: nil, commit: false, appendOrigin: true), repo)
+        let v27 = try await status(repo).staged.map(\.path)
+        XCTAssertEqual(v27, ["f.txt"])
+        let v28 = try await subjects(repo)
+        XCTAssertEqual(v28, ["base"])
+        try await git(["commit", "-q", "-m", "picked"], repo)
+
+        try await git(GitCommand.revert(try await git(["rev-parse", "HEAD"], repo), mainline: nil, commit: true), repo)
+        XCTAssertNil(read("f.txt", repo))
+        let v29 = try await subjects(repo).first
+        XCTAssertEqual(v29, "Revert \"picked\"")
+
+        // 合并提交：-m 1 以第一父提交为主线。
+        try await git(["merge", "-q", "--no-ff", "--no-edit", "feature"], repo)
+        let merge = try await git(["rev-parse", "HEAD"], repo)
+        try await git(GitCommand.revert(merge, mainline: 1, commit: true), repo)
+        XCTAssertNil(read("f.txt", repo))
+        try await git(["switch", "-q", "-c", "other", baseSHA], repo)
+        try await git(GitCommand.cherryPick(merge, mainline: 1, commit: true, appendOrigin: false), repo)
+        XCTAssertEqual(read("f.txt", repo), "feature\n")
+    }
+
+    func testConflictStatesAndContinueSkipAbort() async throws {
+        let repo = try await makeRepo()
+        try await commit("a.txt", "base\n", "base", repo)
+        try await git(["switch", "-q", "-c", "feature"], repo)
+        let theirs = try await commit("a.txt", "feature\n", "feature edit", repo)
+        try await git(["switch", "-q", "main"], repo)
+        let ours = try await commit("a.txt", "main\n", "main edit", repo)
+        let gitDir = repo.appendingPathComponent(".git")
+
+        // cherry-pick 冲突：预判为冲突，状态为 cherryPick，可 Abort。
+        let v30 = try await Git.run(GitCommand.mergeTreeCheck(base: theirs + "^", theirs: theirs), in: repo,
+                                         allowedStatus: [0, 1]).status
+        XCTAssertEqual(v30, 1)
+        _ = try? await git(GitCommand.cherryPick(theirs, mainline: nil, commit: true, appendOrigin: false), repo)
+        XCTAssertEqual(OperationState.detect(gitDirectory: gitDir), OperationState(kind: .cherryPick, head: theirs))
+        try await git(GitCommand.abortOperation(.cherryPick), repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+        let v31 = try await git(["rev-parse", "HEAD"], repo)
+        XCTAssertEqual(v31, ours)
+
+        // cherry-pick 冲突后解决并 Continue。
+        _ = try? await git(GitCommand.cherryPick(theirs, mainline: nil, commit: true, appendOrigin: false), repo)
+        try write("resolved\n", "a.txt", repo)
+        try await git(["add", "a.txt"], repo)
+        try await git(GitCommand.continueOperation(.cherryPick)!, repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+        let v32 = try await subjects(repo).first
+        XCTAssertEqual(v32, "feature edit")
+
+        // revert 冲突：状态为 revert，Skip 放弃这一步。
+        try await commit("a.txt", "later\n", "later", repo)
+        _ = try? await git(GitCommand.revert(ours, mainline: nil, commit: true), repo)
+        XCTAssertEqual(OperationState.detect(gitDirectory: gitDir)?.kind, .revert)
+        try await git(GitCommand.skipOperation(.revert)!, repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+
+        // merge 冲突。
+        _ = try? await git(["merge", "--no-edit", "feature"], repo)
+        XCTAssertEqual(OperationState.detect(gitDirectory: gitDir)?.kind, .merge)
+        XCTAssertNil(GitCommand.continueOperation(.merge))
+        try await git(GitCommand.abortOperation(.merge), repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+
+        // rebase 冲突：状态带分支、onto 与进度；Abort 恢复原样。
+        let before = try await git(["rev-parse", "HEAD"], repo)
+        _ = try? await git(GitCommand.rebase(onto: "feature", updateRefs: false, autostash: false), repo)
+        let state = try XCTUnwrap(OperationState.detect(gitDirectory: gitDir))
+        XCTAssertEqual(state.kind, .rebase)
+        XCTAssertEqual(state.branch, "main")
+        XCTAssertEqual(state.onto, theirs)
+        XCTAssertNotNil(state.head)
+        XCTAssertNotNil(state.total)
+        try await git(GitCommand.abortOperation(.rebase), repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+        let v33 = try await git(["rev-parse", "HEAD"], repo)
+        XCTAssertEqual(v33, before)
+
+        // rebase 冲突后 Skip 掉冲突的提交直到完成。
+        _ = try? await git(GitCommand.rebase(onto: "feature", updateRefs: false, autostash: false), repo)
+        while OperationState.detect(gitDirectory: gitDir) != nil {
+            _ = try? await git(GitCommand.skipOperation(.rebase)!, repo)
+        }
+        let v34 = try await git(["merge-base", "--is-ancestor", "feature", "HEAD"], repo, allowed: [0, 1])
+        XCTAssertEqual(v34, "")
+    }
+
+    func testRebaseOptions() async throws {
+        let repo = try await makeRepo()
+        try await commit("a.txt", "base\n", "base", repo)
+        try await git(["switch", "-q", "-c", "upstream"], repo)
+        let upstream = try await commit("u.txt", "u\n", "upstream", repo)
+        try await git(["switch", "-q", "main"], repo)
+        try await commit("m.txt", "m\n", "m1", repo)
+        try await git(["branch", "dependent"], repo)
+        try await commit("m.txt", "m2\n", "m2", repo)
+        try write("dirty\n", "a.txt", repo)
+
+        try await git(GitCommand.rebase(onto: "upstream", updateRefs: true, autostash: true), repo)
+        let v35 = try await subjects(repo)
+        XCTAssertEqual(v35, ["m2", "m1", "upstream", "base"])
+        XCTAssertEqual(read("a.txt", repo), "dirty\n")
+        // Update dependent branches：dependent 跟着移到新的 m1 上。
+        let v36 = try await git(["log", "-1", "--format=%s", "dependent"], repo)
+        XCTAssertEqual(v36, "m1")
+        let v37 = try await git(["merge-base", "--is-ancestor", upstream, "dependent"], repo, allowed: [0, 1])
+        XCTAssertEqual(v37, "")
+    }
+
+    func testInteractiveRebase() async throws {
+        let repo = try await makeRepo()
+        let base = try await commit("a.txt", "0\n", "base", repo)
+        try await commit("1.txt", "1\n", "one", repo)
+        try await commit("2.txt", "2\n", "two", repo)
+        try await commit("3.txt", "3\n", "three", repo)
+        try await commit("4.txt", "4\n", "four", repo)
+        try await commit("5.txt", "5\n", "five", repo)
+
+        var items = try await InteractiveRebase.load(base: base, in: repo)
+        XCTAssertEqual(items.map(\.subject), ["one", "two", "three", "four", "five"])
+
+        // 校验：第一条不能 squash，reword 不能为空。
+        var invalid = items
+        invalid[0].action = .squash
+        XCTAssertNotNil(InteractiveRebase.validate(invalid))
+        invalid = items
+        invalid[1].action = .reword
+        invalid[1].newMessage = "  "
+        XCTAssertNotNil(InteractiveRebase.validate(invalid))
+
+        // one: reword（多行说明、带单引号）；two: fixup 进 one；three: drop；five 移到 four 前面并 squash 进 four。
+        items[0].action = .reword
+        items[0].newMessage = "one renamed's\n\nbody line"
+        items[1].action = .fixup
+        items[2].action = .drop
+        let five = items[4]
+        items.remove(at: 4)
+        items.insert(five, at: 3)
+        items[4].action = .squash
+        XCTAssertNil(InteractiveRebase.validate(items))
+
+        try await InteractiveRebase.run(items, base: base, updateRefs: false, in: repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: repo.appendingPathComponent(".git")))
+        // 结果：base、one（reword 并吸收 two）、five（吸收 four）。
+        let reworded = try await git(["log", "--format=%B", "-1", "HEAD~1"], repo)
+        XCTAssertEqual(reworded, "one renamed's\n\nbody line")
+        let count = try await git(["rev-list", "--count", "HEAD"], repo)
+        XCTAssertEqual(count, "3")
+        let firstFiles = try await git(["show", "--name-only", "--format=", "HEAD~1"], repo)
+        XCTAssertEqual(firstFiles, "1.txt\n2.txt")
+        XCTAssertNil(read("3.txt", repo))
+        let squashed = try await git(["log", "-1", "--format=%B"], repo)
+        XCTAssertTrue(squashed.hasPrefix("five") && squashed.contains("four"), squashed)
+        XCTAssertFalse(squashed.contains("#"), squashed)
+        let lastFiles = try await git(["show", "--name-only", "--format=", "HEAD"], repo)
+        XCTAssertEqual(lastFiles, "4.txt\n5.txt")
+
+        // edit 停下：处于 rebase 状态，Continue 后完成。
+        var again = try await InteractiveRebase.load(base: base, in: repo)
+        again[0].action = .edit
+        try? await InteractiveRebase.run(again, base: base, updateRefs: false, in: repo)
+        let gitDir = repo.appendingPathComponent(".git")
+        XCTAssertEqual(OperationState.detect(gitDirectory: gitDir)?.kind, .rebase)
+        try await git(GitCommand.continueOperation(.rebase)!, repo)
+        XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+    }
+
+    func testFormatPatchAndApply() async throws {
+        let repo = try await makeRepo()
+        try await commit("a.txt", "1\n", "one", repo)
+        let sha = try await commit("a.txt", "1\n2\n", "two", repo)
+        let patch = try await git(GitCommand.formatPatch(sha), repo) + "\n"
+        XCTAssertTrue(patch.contains("Subject: [PATCH] two"))
+        try await git(["reset", "-q", "--hard", "HEAD~1"], repo)
+        try await git(GitCommand.applyPatch, repo, input: patch)
+        XCTAssertEqual(read("a.txt", repo), "1\n2\n")
+    }
+
+    // MARK: - 储藏
+
+    func testStash() async throws {
+        let repo = try await makeRepo()
+        try await commit("a.txt", "1\n", "one", repo)
+        try await commit("b.txt", "1\n", "one b", repo)
+        try write("2\n", "a.txt", repo)
+        try write("2\n", "b.txt", repo)
+        try write("new\n", "new.txt", repo)
+
+        // Stash 选中文件：只储藏 a.txt。
+        try await git(GitCommand.stash(message: "only a", withPaths: true), repo, input: ":(literal)a.txt")
+        XCTAssertEqual(read("a.txt", repo), "1\n")
+        XCTAssertEqual(read("b.txt", repo), "2\n")
+
+        // Stage new files：先暂存新文件，储藏时一并带走。
+        try await git(["add", "--", "new.txt"], repo)
+        try await git(GitCommand.stash(message: "rest", withPaths: false), repo)
+        let v43 = try await status(repo)
+        XCTAssertEqual(v43, WorkingStatus())
+
+        var stashes = StashParser.parse(try await git(["stash", "list", "--format=" + StashParser.format], repo))
+        XCTAssertEqual(stashes.map(\.title), ["rest", "only a"])
+        XCTAssertEqual(stashes.map(\.index), [0, 1])
+
+        // Rename：store 新说明后删掉旧条目（旧条目下移一位）。
+        try await git(GitCommand.stashStore(stashes[1].sha, message: "renamed"), repo)
+        try await git(GitCommand.stashDrop("stash@{2}"), repo)
+        stashes = StashParser.parse(try await git(["stash", "list", "--format=" + StashParser.format], repo))
+        XCTAssertEqual(stashes.map(\.message), ["renamed", "On main: rest"])
+
+        // Apply（保留） / Apply + Delete stash after applying（pop）/ Delete。
+        try await git(GitCommand.stashApply("stash@{0}"), repo)
+        XCTAssertEqual(read("a.txt", repo), "2\n")
+        let listed = try await git(["stash", "list", "--format=" + StashParser.format], repo)
+        XCTAssertEqual(StashParser.parse(listed).count, 2)
+        try await git(["checkout", "--", "a.txt"], repo)
+        try await git(GitCommand.stashPop("stash@{1}"), repo)
+        XCTAssertEqual(read("new.txt", repo), "new\n")
+        XCTAssertEqual(read("b.txt", repo), "2\n")
+        try await git(GitCommand.stashDrop("stash@{0}"), repo)
+        let v44 = try await git(["stash", "list"], repo)
+        XCTAssertEqual(v44, "")
+    }
+
+    // MARK: - 本地改动
+
+    func testDiscardAndCompare() async throws {
+        let repo = try await makeRepo()
+        let first = try await commit("a.txt", "1\n", "one", repo)
+        try await commit("b.txt", "b\n", "two", repo)
+        // a.txt 有暂存和未暂存两层改动：Discard 只丢弃未暂存的部分。
+        try write("staged\n", "a.txt", repo)
+        try await git(["add", "a.txt"], repo)
+        try write("unstaged\n", "a.txt", repo)
+        try FileManager.default.removeItem(at: repo.appendingPathComponent("b.txt"))
+        try await git(GitCommand.discardUnstaged, repo, input: ":(literal)a.txt\0:(literal)b.txt")
+        XCTAssertEqual(read("a.txt", repo), "staged\n")
+        XCTAssertEqual(read("b.txt", repo), "b\n")
+        let v45 = try await status(repo).staged.map(\.path)
+        XCTAssertEqual(v45, ["a.txt"])
+        let v46 = try await status(repo).unstaged.isEmpty
+        XCTAssertTrue(v46)
+
+        // Compare to Local Changes：first 与工作区的差异包含 a.txt（工作区改动）和 b.txt（之后的提交）。
+        let files = NameStatusParser.parse(try await Git.run(GitCommand.diffNameStatus(base: first), in: repo).data)
+        XCTAssertEqual(files.map(\.path), ["a.txt", "b.txt"])
+        XCTAssertEqual(files.map(\.kind), [.modified, .added])
+        let diff = try await git(GitCommand.diffFile(base: first, paths: ["a.txt"]), repo)
+        XCTAssertTrue(diff.contains("+staged"))
+    }
+
+    // MARK: - 纯函数
+
+    func testRefNameValidation() {
+        for valid in ["feature/x", "fix-1", "中文分支", "a.b", "v1.0"] { XCTAssertNil(RefName.validationError(valid), valid) }
+        for invalid in ["", "-x", "a b", "a..b", "a/", "/a", "a//b", "a.lock", "a/.b", "a@{1}", "a~1", "a^", "a:b", "a?", "a*",
+                        "a[", "a\\b", "@", "a."] {
+            XCTAssertNotNil(RefName.validationError(invalid), invalid)
+        }
+    }
+
+    func testRefNameMatchesGit() async throws {
+        let repo = try await makeRepo()
+        for name in ["feature/x", "a..b", "a b", "a.lock", "x/.y", "ok-1", "a@{b"] {
+            let output = try await Git.run(["check-ref-format", "--branch", name], in: repo, allowedStatus: [0, 1, 128])
+            XCTAssertEqual(RefName.validationError(name) == nil, output.status == 0, name)
+        }
+    }
+
+    func testIgnoreRules() {
+        XCTAssertEqual(IgnoreRule.file("dir/a.txt"), "/dir/a.txt")
+        XCTAssertEqual(IgnoreRule.file("#weird[1].txt"), "/\\#weird\\[1\\].txt")
+        XCTAssertEqual(IgnoreRule.fileExtension("dir/a.txt"), "*.txt")
+        XCTAssertNil(IgnoreRule.fileExtension("Makefile"))
+        XCTAssertEqual(IgnoreRule.append("*.log", to: "a\n"), "a\n*.log\n")
+        XCTAssertEqual(IgnoreRule.append("*.log", to: "a"), "a\n*.log\n")
+        XCTAssertEqual(IgnoreRule.append("a", to: "a\n"), "a\n")
+    }
+
+    func testIgnoreRuleMatchesGit() async throws {
+        let repo = try await makeRepo()
+        try write("x\n", "dir/#weird[1].txt", repo)
+        try write("x\n", "keep.txt", repo)
+        try write("/" + "dir/" + IgnoreRule.escape("#weird[1].txt") + "\n", ".gitignore", repo)
+        let untracked = try await status(repo).unstaged.map(\.path)
+        XCTAssertEqual(untracked, [".gitignore", "keep.txt"])
+    }
+
+    func testStashTitle() {
+        let entry = StashEntry(ref: "stash@{3}", sha: "x", date: Date(), message: "WIP on main: abc123 subject")
+        XCTAssertEqual(entry.index, 3)
+        XCTAssertEqual(entry.title, "abc123 subject")
+        XCTAssertEqual(StashEntry(ref: "stash@{0}", sha: "x", date: Date(), message: "On feature/x: msg").title, "msg")
+    }
+}

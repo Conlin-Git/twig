@@ -75,6 +75,7 @@ struct CommitListView: View {
                                 repo.selectedCommitSHA = commit.sha
                                 focused = true
                             }
+                            .contextMenu { CommitMenu(repo: repo, commit: commit) }
                     }
                 }
             }
@@ -82,6 +83,10 @@ struct CommitListView: View {
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
+            .onCopyCommand {
+                guard let sha = repo.selectedCommitSHA else { return [] }
+                return [NSItemProvider(object: sha as NSString)]
+            }
             .onKeyPress(.downArrow) { move(1, proxy); return .handled }
             .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
             .onChange(of: repo.scrollTarget) { _, target in
@@ -102,6 +107,38 @@ struct CommitListView: View {
         let next = min(max(index + offset, 0), repo.commits.count - 1)
         repo.selectedCommitSHA = repo.commits[next].sha
         proxy.scrollTo(repo.commits[next].sha)
+    }
+}
+
+/// Fork 的提交右键菜单。
+struct CommitMenu: View {
+    @ObservedObject var repo: RepositoryModel
+    let commit: Commit
+
+    var body: some View {
+        let busy = repo.isBusy
+        let branch = repo.headBranch ?? "HEAD"
+        let isHead = commit.sha == repo.headSHA
+        let blocked = busy || repo.isMerging
+        let onBranch = repo.currentBranchCommits?.contains(commit.sha) ?? true
+        Button("New Branch…") { repo.sheet = .newBranch(repo.target(commit)) }.disabled(busy)
+        Button("New Tag…") { repo.sheet = .newTag(repo.target(commit)) }.disabled(busy)
+        Divider()
+        Button("Rebase '\(branch)' to Here…") { repo.sheet = .rebase(repo.target(commit)) }
+            .disabled(blocked || isHead || repo.headBranch == nil)
+        Button("Interactively Rebase '\(branch)' to Here…") { repo.sheet = .interactiveRebase(repo.target(commit)) }
+            .disabled(blocked || isHead || !onBranch)
+        Divider()
+        Button("Reset '\(branch)' to Here…") { repo.sheet = .reset(commit) }.disabled(blocked)
+        Divider()
+        Button("Checkout Commit…") { Task { await repo.checkoutDetached(repo.target(commit)) } }.disabled(blocked)
+        Button("Cherry-pick Commit…") { repo.sheet = .cherryPick(commit) }.disabled(blocked || isHead || !repo.hasHEAD)
+        Button("Revert Commit…") { repo.sheet = .revert(commit) }.disabled(blocked || !repo.hasHEAD)
+        Button("Save as Patch…") { repo.savePatch(commit) }.disabled(busy || commit.parents.count > 1)
+        Divider()
+        Button("Compare to Local Changes") { repo.sheet = .compare(commit) }
+        Divider()
+        Button("Copy Commit SHA") { repo.copySHA(commit) }.keyboardShortcut("c")
     }
 }
 

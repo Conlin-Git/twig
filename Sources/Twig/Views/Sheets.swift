@@ -121,23 +121,38 @@ func branchLabel(_ name: String) -> some View {
 
 struct PushSheet: View {
     @ObservedObject var repo: RepositoryModel
+    /// 右键分支 › Push to 'origin'… 时预选的分支；默认是当前分支。
+    var initialBranch: String?
+    @State private var local = ""
     @State private var remote = ""
     @State private var remoteBranch = ""
     @State private var setUpstream = false
+    @State private var pushTags = false
+    @State private var force = false
+
+    private var branch: BranchRef? { repo.localBranches.first { $0.name == local } }
 
     var body: some View {
-        let branch = repo.currentBranch
         SheetFrame(title: "Push", subtitle: "Push your local changes to remote repository", actionTitle: "Push",
                    actionDisabled: branch == nil || remote.isEmpty || remoteBranch.trimmingCharacters(in: .whitespaces).isEmpty) {
             guard let branch else { return }
+            let tags = pushTags, forcePush = force
             Task {
                 await repo.push(local: branch.name, remote: remote,
-                                remoteBranch: remoteBranch.trimmingCharacters(in: .whitespaces), setUpstream: setUpstream)
+                                remoteBranch: remoteBranch.trimmingCharacters(in: .whitespaces), setUpstream: setUpstream,
+                                force: forcePush, tags: tags)
             }
         } content: {
-            if let branch {
+            if !repo.localBranches.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                    FieldRow(label: "Branch") { branchLabel(branch.name) }
+                    FieldRow(label: "Branch") {
+                        Picker("", selection: $local) {
+                            ForEach(repo.localBranches) { ref in
+                                Label { Text(ref.name) } icon: { Image(nsImage: MenuIcons.branch) }.tag(ref.name)
+                            }
+                        }
+                        .labelsHidden()
+                    }
                     FieldRow(label: "To") {
                         HStack(spacing: 4) {
                             Picker("", selection: $remote) {
@@ -152,24 +167,32 @@ struct PushSheet: View {
                     }
                     GridRow {
                         Color.clear.frame(width: 1, height: 1)
-                        Toggle("Create tracking reference", isOn: $setUpstream)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("Create tracking reference", isOn: $setUpstream)
+                            Toggle("Push all tags", isOn: $pushTags)
+                            Toggle("Force push", isOn: $force)
+                        }
                     }
                 }
                 if repo.remotes.isEmpty {
                     Text("This repository has no remotes.").foregroundStyle(.red)
                 }
-                if branch.ahead == 0, branch.upstream != nil, !branch.upstreamGone {
+                if let branch, branch.ahead == 0, branch.upstream != nil, !branch.upstreamGone {
                     Text("Branch is up to date with \(branch.upstream ?? "").").foregroundStyle(.secondary).font(.callout)
                 }
             } else {
-                Text("HEAD is detached. Checkout a branch before pushing.").foregroundStyle(.secondary)
+                Text("There is no local branch to push.").foregroundStyle(.secondary)
             }
         }
-        .onAppear(perform: setDefaults)
+        .onAppear {
+            local = initialBranch ?? repo.currentBranch?.name ?? repo.localBranches.first?.name ?? ""
+            setDefaults()
+        }
+        .onChange(of: local) { _, _ in setDefaults() }
     }
 
     private func setDefaults() {
-        guard let branch = repo.currentBranch else { return }
+        guard let branch else { return }
         if let upstream = branch.upstream, !branch.upstreamGone,
            let match = repo.remotes.first(where: { upstream.hasPrefix($0 + "/") }) {
             remote = match
@@ -186,9 +209,12 @@ struct PushSheet: View {
 /// 与 Fork 一致：先选 Remote，再选该远程下的 Branch，Into 显示当前分支；默认是当前分支的上游。
 struct PullSheet: View {
     @ObservedObject var repo: RepositoryModel
+    /// 右键远程分支 › Pull into 'current'… 时预选的远程分支。
+    var preset: BranchRef?
     @State private var remote = ""
     @State private var branch = ""
     @State private var rebase = false
+    @State private var autostash = false
 
     private var remoteBranches: [BranchRef] { repo.branches.filter { $0.isRemote && $0.remote == remote } }
 
@@ -196,8 +222,9 @@ struct PullSheet: View {
         SheetFrame(title: "Pull", subtitle: "Pull remote changes and merges them into your local branch", actionTitle: "Pull",
                    actionDisabled: remote.isEmpty || branch.isEmpty || repo.headBranch == nil) {
             let useUpstream = repo.currentBranch?.upstream == remote + "/" + branch
+            let stash = autostash
             Task {
-                await repo.pull(remote: useUpstream ? nil : remote, branch: useUpstream ? nil : branch, rebase: rebase)
+                await repo.pull(remote: useUpstream ? nil : remote, branch: useUpstream ? nil : branch, rebase: rebase, autostash: stash)
             }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
@@ -218,7 +245,10 @@ struct PullSheet: View {
                 FieldRow(label: "Into") { branchLabel(repo.headBranch ?? "Detached HEAD") }
                 GridRow {
                     Color.clear.frame(width: 1, height: 1)
-                    Toggle("Rebase instead of merge", isOn: $rebase)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Rebase instead of merge", isOn: $rebase)
+                        Toggle("Stash and reapply local changes", isOn: $autostash)
+                    }
                 }
             }
         }
@@ -229,6 +259,11 @@ struct PullSheet: View {
     }
 
     private func setDefaults() {
+        if let preset, let presetRemote = preset.remote {
+            remote = presetRemote
+            branch = preset.branchName
+            return
+        }
         let current = repo.currentBranch
         if let upstream = current?.upstream, let ref = repo.branches.first(where: { $0.isRemote && $0.name == upstream }),
            let refRemote = ref.remote {

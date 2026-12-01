@@ -206,20 +206,43 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     @objc func showLocalChanges(_ sender: Any?) { selected?.section = .changes }
     @objc func showAllCommits(_ sender: Any?) { selected?.section = .commits }
     @objc func refresh(_ sender: Any?) { if let repo = selected { Task { await repo.refresh() } } }
-    @objc func fetch(_ sender: Any?) { if let repo = selected { Task { await repo.fetch() } } }
+    /// 与 Fork 一致：Fetch… 打开弹窗，Quick Fetch / Pull / Push 直接执行（按住 ⌥ 显示）。
+    @objc func fetch(_ sender: Any?) { selected?.sheet = .fetch }
     @objc func pull(_ sender: Any?) { selected?.sheet = .pull }
     @objc func push(_ sender: Any?) { selected?.sheet = .push }
+    @objc func quickFetch(_ sender: Any?) { if let repo = selected { Task { await repo.fetch() } } }
+    @objc func quickPull(_ sender: Any?) { if let repo = selected { Task { await repo.quickPull() } } }
+    @objc func quickPush(_ sender: Any?) { if let repo = selected { Task { await repo.quickPush() } } }
+    @objc func saveStash(_ sender: Any?) { selected?.sheet = .saveStash([]) }
+    @objc func newBranch(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newBranch(target) } }
+    @objc func newTag(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newTag(target) } }
+    @objc func applyPatch(_ sender: Any?) { selected?.applyPatch() }
     @objc func revealInFinder(_ sender: Any?) {
         if let repo = selected { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
     }
 
     private func isEnabled(_ action: Selector?) -> Bool {
         guard let action else { return true }
-        let repoActions: [Selector] = [#selector(fetch(_:)), #selector(pull(_:)), #selector(push(_:))]
+        let repoActions: [Selector] = [#selector(fetch(_:)), #selector(pull(_:)), #selector(push(_:)), #selector(quickFetch(_:)),
+                                       #selector(quickPull(_:)), #selector(quickPush(_:))]
         if repoActions.contains(action) {
             guard let repo = selected, !repo.isBusy else { return false }
-            if action == #selector(pull(_:)) || action == #selector(push(_:)) { return repo.headBranch != nil && !repo.remotes.isEmpty }
+            if [#selector(pull(_:)), #selector(push(_:)), #selector(quickPull(_:)), #selector(quickPush(_:))].contains(action) {
+                return repo.headBranch != nil && !repo.remotes.isEmpty
+            }
             return !repo.remotes.isEmpty
+        }
+        if action == #selector(saveStash(_:)) {
+            guard let repo = selected else { return false }
+            return !repo.isBusy && !repo.isMerging && !repo.status.all.isEmpty
+        }
+        if [#selector(newBranch(_:)), #selector(newTag(_:))].contains(action) {
+            guard let repo = selected else { return false }
+            return !repo.isBusy && repo.headTarget != nil
+        }
+        if action == #selector(applyPatch(_:)) {
+            guard let repo = selected else { return false }
+            return !repo.isBusy
         }
         if [#selector(refresh(_:)), #selector(showLocalChanges(_:)), #selector(showAllCommits(_:)),
             #selector(revealInFinder(_:))].contains(action) {
@@ -252,7 +275,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch identifier {
-        case .fetch: return button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch all remotes (⇧⌘F)")
+        case .fetch: return button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch (⇧⌘F)")
         case .pull: return button(identifier, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)")
         case .push: return button(identifier, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)")
         case .activity:

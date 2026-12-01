@@ -7,19 +7,65 @@ import TwigCore
 final class RepositoryModel: ObservableObject, Identifiable {
     enum Section { case changes, commits }
 
+    /// 被操作的提交（右键菜单的目标）：分支、标签或提交。
+    struct Target: Hashable {
+        /// 传给 git 的修订名（分支名、标签的完整引用或 SHA）。
+        let revision: String
+        /// 界面上显示的名字。
+        let label: String
+        let sha: String
+    }
+
     enum Sheet: Identifiable {
-        case push, pull
+        case push, pull, fetch
+        case pushBranch(BranchRef)
+        case pullFrom(BranchRef)
         case checkoutRemote(BranchRef)
-        case merge(BranchRef)
+        case merge(Target)
         case mergeTool(FileChange)
+        case newBranch(Target)
+        case newTag(Target)
+        case rebase(Target)
+        case interactiveRebase(Target)
+        case reset(Commit)
+        case cherryPick(Commit)
+        case revert(Commit)
+        case compare(Commit)
+        case renameBranch(BranchRef)
+        case deleteBranch(BranchRef)
+        case deleteTag(TagRef)
+        case saveStash([FileChange])
+        case applyStash(StashEntry)
+        case renameStash(StashEntry)
+        case remote(String?)
+        case ignore(String)
 
         var id: String {
             switch self {
             case .push: "push"
             case .pull: "pull"
+            case .fetch: "fetch"
+            case .pushBranch(let ref): "push:" + ref.fullName
+            case .pullFrom(let ref): "pull:" + ref.fullName
             case .checkoutRemote(let ref): "checkout:" + ref.fullName
-            case .merge(let ref): "merge:" + ref.fullName
+            case .merge(let target): "merge:" + target.revision
             case .mergeTool(let file): "mergetool:" + file.path
+            case .newBranch(let target): "newbranch:" + target.revision
+            case .newTag(let target): "newtag:" + target.revision
+            case .rebase(let target): "rebase:" + target.revision
+            case .interactiveRebase(let target): "irebase:" + target.revision
+            case .reset(let commit): "reset:" + commit.sha
+            case .cherryPick(let commit): "cherrypick:" + commit.sha
+            case .revert(let commit): "revert:" + commit.sha
+            case .compare(let commit): "compare:" + commit.sha
+            case .renameBranch(let ref): "rename:" + ref.fullName
+            case .deleteBranch(let ref): "delete:" + ref.fullName
+            case .deleteTag(let tag): "deletetag:" + tag.name
+            case .saveStash(let files): "stash:" + files.map(\.id).joined(separator: ",")
+            case .applyStash(let stash): "applystash:" + stash.sha
+            case .renameStash(let stash): "renamestash:" + stash.sha
+            case .remote(let name): "remote:" + (name ?? "")
+            case .ignore(let pattern): "ignore:" + pattern
             }
         }
     }
@@ -32,12 +78,17 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let subject: String
     }
 
-    /// 正在进行的合并（存在 MERGE_HEAD）。
+    /// 正在进行、需要解决冲突或继续的操作：合并、变基、cherry-pick、revert、应用补丁。
     struct MergeState: Equatable {
-        /// 被合并的分支（取自 MERGE_MSG），如 feature/x。
+        let kind: OperationKind
+        /// 对方（git 的 theirs）：被合并的分支（取自 MERGE_MSG）、正在重放 / 拣选 / 还原的提交。
         let source: String
+        /// 我方（git 的 ours）：当前分支；变基时是目标提交。
+        let target: String
         let theirs: CommitSummary?
         let ours: CommitSummary?
+        let step: Int?
+        let total: Int?
     }
 
     struct Failure: Identifiable {
@@ -61,6 +112,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var status = WorkingStatus()
     @Published private(set) var branches: [BranchRef] = []
     @Published private(set) var remotes: [String] = []
+    @Published private(set) var tags: [TagRef] = []
+    @Published private(set) var stashes: [StashEntry] = []
     @Published private(set) var headBranch: String?
     @Published private(set) var headSHA: String?
     @Published private(set) var loaded = false
@@ -154,7 +207,9 @@ final class RepositoryModel: ObservableObject, Identifiable {
         async let headOutput = try? Git.run(["symbolic-ref", "--short", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
         async let shaOutput = try? Git.run(["rev-parse", "--verify", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
 
-        async let mergeHeadOutput = try? Git.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
+        async let tagsOutput = try? Git.run(["for-each-ref", "--sort=-creatordate", "--format=" + TagParser.format, "refs/tags"],
+                                            in: dir, readOnly: true)
+        async let stashOutput = try? Git.run(["stash", "list", "--format=" + StashParser.format], in: dir, readOnly: true)
         // 文件很多时解析也要时间，放到后台线程。
         let statusData = (await statusOutput)?.data, refsText = (await refsOutput)?.text
         let (newStatus, newBranches) = await Task.detached(priority: .userInitiated) {
@@ -171,9 +226,12 @@ final class RepositoryModel: ObservableObject, Identifiable {
             let kept = selectedChangeIDs.intersection(ids)
             if kept != selectedChangeIDs { selectedChangeIDs = kept } else { reloadChangeDiff() }
         }
-        let mergeHead = (await mergeHeadOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await updateMergeState(mergeHead: mergeHead.isEmpty ? nil : mergeHead)
+        let newTags = (await tagsOutput).map { TagParser.parse($0.text) } ?? []
+        let newStashes = (await stashOutput).map { StashParser.parse($0.text) } ?? []
+        if tags != newTags { tags = newTags }
+        if stashes != newStashes { stashes = newStashes }
         if branches != newBranches { branches = newBranches }
+        await updateMergeState(OperationState.detect(gitDirectory: info.gitDirectory))
         let existing = Set(newBranches.map(\.fullName))
         if filteredRefs.contains(where: { !existing.contains($0) }) { filteredRefs.removeAll { !existing.contains($0) } }
         if remotes != newRemotes { remotes = newRemotes }
@@ -185,7 +243,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
             expandedNodes.formUnion(newRemotes.prefix(1).map { "R:" + $0 })
         }
 
-        let signature = ([headSHA ?? "-"] + filteredRefs + newBranches.map { $0.fullName + $0.sha }).joined(separator: ",")
+        let signature = ([headSHA ?? "-"] + filteredRefs + newBranches.map { $0.fullName + $0.sha } + newTags.map { $0.name + $0.sha })
+            .joined(separator: ",")
         if signature != refsSignature || commits.isEmpty {
             refsSignature = signature
             await loadCommits()
@@ -269,7 +328,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     var isMerging: Bool { mergeState != nil }
     var conflictedFiles: [FileChange] { status.unstaged.filter { $0.kind == .conflicted } }
 
-    private func gitPath(_ name: String) async -> URL? {
+    func gitPath(_ name: String) async -> URL? {
         guard let path = try? await Git.run(["rev-parse", "--git-path", name], in: directory, readOnly: true).text
             .trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
         return path.hasPrefix("/") ? URL(fileURLWithPath: path) : directory.appendingPathComponent(path)
@@ -284,22 +343,42 @@ final class RepositoryModel: ObservableObject, Identifiable {
                              subject: fields[3...].joined(separator: "\u{1f}"))
     }
 
-    /// 进入合并状态时读取 MERGE_MSG（被合并分支名、预填提交说明）和两侧的提交信息。
-    private func updateMergeState(mergeHead: String?) async {
-        guard let mergeHead else {
+    /// 进入合并 / 变基 / cherry-pick / revert 状态时读取双方的提交信息；
+    /// 合并、cherry-pick、revert 用 MERGE_MSG 预填提交说明（被合并分支名也取自这里）。
+    private func updateMergeState(_ operation: OperationState?) async {
+        guard let operation else {
             if mergeState != nil { mergeState = nil }
             mergeMessageLoaded = false
             await prefillSquashMessage()
             return
         }
-        guard mergeState == nil || !mergeMessageLoaded else { return }
+        if mergeMessageLoaded, mergeState?.kind == operation.kind, mergeState?.step == operation.step { return }
         mergeMessageLoaded = true
-        let message = await gitPath("MERGE_MSG").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-        async let theirs = summary(mergeHead)
-        async let ours = summary("HEAD")
-        mergeState = MergeState(source: MergeMessage.source(from: message) ?? String(mergeHead.prefix(7)),
-                                theirs: await theirs, ours: await ours)
-        if commitSubject.isEmpty, commitDescription.isEmpty, !message.isEmpty {
+        let message = operation.kind == .rebase ? ""
+            : await gitPath("MERGE_MSG").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        let theirsRevision = operation.head
+        var theirsSummary: CommitSummary?
+        if let theirsRevision { theirsSummary = await summary(theirsRevision) }
+        let oursSummary = await summary("HEAD")
+        let short = theirsRevision.map { String($0.prefix(7)) } ?? ""
+        let source: String, target: String
+        switch operation.kind {
+        case .merge:
+            source = MergeMessage.source(from: message) ?? short
+            target = headBranch ?? "HEAD"
+        case .rebase:
+            source = short.isEmpty ? (operation.branch ?? "HEAD") : short
+            target = operation.onto.map { onto in branches.first { $0.sha == onto }?.name ?? String(onto.prefix(7)) } ?? "HEAD"
+        case .cherryPick, .revert:
+            source = short
+            target = headBranch ?? "HEAD"
+        case .applyMailbox:
+            source = "patch"
+            target = headBranch ?? "HEAD"
+        }
+        mergeState = MergeState(kind: operation.kind, source: source, target: target, theirs: theirsSummary, ours: oursSummary,
+                                step: operation.step, total: operation.total)
+        if operation.kind != .rebase, commitSubject.isEmpty, commitDescription.isEmpty, !message.isEmpty {
             let parts = MergeMessage.split(message)
             commitSubject = parts.subject
             commitDescription = parts.description
@@ -317,35 +396,21 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     /// 合并前预判是否会冲突（git merge-tree，需要 git 2.38+；不支持时返回 nil）。
-    func mergeWillConflict(_ ref: BranchRef) async -> Bool? {
-        guard let output = try? await Git.run(["merge-tree", "--write-tree", "--quiet", "HEAD", ref.name], in: directory,
+    func mergeWillConflict(_ target: Target) async -> Bool? {
+        guard let output = try? await Git.run(["merge-tree", "--write-tree", "--quiet", "HEAD", target.revision], in: directory,
                                               readOnly: true, allowedStatus: [0, 1]) else { return nil }
         return output.status == 1
     }
 
-    func merge(_ ref: BranchRef, type: MergeType) async {
+    func merge(_ target: Target, type: MergeType) async {
         mergeMessageLoaded = false
-        await perform("Merging \(ref.name)…") {
-            try await Git.run(type.arguments + [ref.name], in: directory)
+        await perform("Merging \(target.label)…") {
+            try await Git.run(type.arguments + [target.revision], in: directory)
         }
         if !conflictedFiles.isEmpty {
             section = .changes
             if let first = conflictedFiles.first { selectedChangeIDs = [first.id] }
         }
-    }
-
-    func abortMerge() async {
-        let alert = NSAlert()
-        alert.messageText = "Do you want to abort the merge?"
-        alert.informativeText = "All uncommitted changes will be lost."
-        alert.addButton(withTitle: "Abort merge")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        await perform("Aborting merge…") {
-            try await Git.run(["merge", "--abort"], in: directory)
-        }
-        commitSubject = ""
-        commitDescription = ""
     }
 
     /// 选用某一方的版本解决冲突；该方删除了文件时按删除处理。
@@ -506,18 +571,20 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
     }
 
-    func reveal(_ ref: BranchRef) {
+    func reveal(_ ref: BranchRef) { reveal(sha: ref.sha) }
+
+    func reveal(sha: String) {
         section = .commits
-        if commits.contains(where: { $0.sha == ref.sha }) {
-            selectedCommitSHA = ref.sha
-            scrollTarget = ref.sha
+        if commits.contains(where: { $0.sha == sha }) {
+            selectedCommitSHA = sha
+            scrollTarget = sha
         }
     }
 
     // MARK: - 操作
 
     @discardableResult
-    private func perform(_ label: String, _ body: () async throws -> Void) async -> Bool {
+    func perform(_ label: String, _ body: () async throws -> Void) async -> Bool {
         guard activity == nil else { NSSound.beep(); return false }
         activity = label
         var succeeded = true
@@ -566,7 +633,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     /// 以 NUL 分隔、按字面匹配的路径列表（配合 --pathspec-file-nul）。
-    private static func pathspec<S: Sequence>(_ paths: S) -> String where S.Element == String {
+    static func pathspec<S: Sequence>(_ paths: S) -> String where S.Element == String {
         paths.map { ":(literal)" + $0 }.joined(separator: "\0")
     }
 
@@ -615,18 +682,17 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
     }
 
-    func pull(remote: String?, branch: String?, rebase: Bool) async {
+    func pull(remote: String?, branch: String?, rebase: Bool, autostash: Bool = false) async {
         await perform("Pulling…") {
-            var arguments = ["pull", "--no-edit", rebase ? "--rebase" : "--no-rebase"]
-            if let remote, let branch { arguments += [remote, branch] }
-            try await Git.run(arguments, in: directory)
+            try await Git.run(GitCommand.pull(remote: remote, branch: branch, rebase: rebase, autostash: autostash), in: directory)
         }
+        showConflictsIfAny()
     }
 
-    func push(local: String, remote: String, remoteBranch: String, setUpstream: Bool) async {
+    func push(local: String, remote: String, remoteBranch: String, setUpstream: Bool, force: Bool = false, tags: Bool = false) async {
         await perform("Pushing to \(remote)…") {
-            try await Git.run(["push"] + (setUpstream ? ["--set-upstream"] : []) + [remote, "refs/heads/\(local):refs/heads/\(remoteBranch)"],
-                              in: directory)
+            try await Git.run(GitCommand.push(local: local, remote: remote, remoteBranch: remoteBranch, setUpstream: setUpstream,
+                                              force: force, tags: tags), in: directory)
         }
     }
 

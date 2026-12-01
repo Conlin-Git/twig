@@ -1,8 +1,8 @@
 import SwiftUI
 import TwigCore
 
-/// 合并进行中时内容区顶部的提示条（与 Fork 一致）：
-/// ⚠ Merging branch 'x' into 'y'. Fix N conflicts and then continue    [Abort] [Resolve]
+/// 合并 / 变基 / cherry-pick / revert 进行中时内容区顶部的提示条（与 Fork 一致）：
+/// ⚠ Merging branch 'x' into 'y'. Fix N conflicts and then continue    [Abort] [Skip] [Continue] [Resolve]
 struct MergeBanner: View {
     @ObservedObject var repo: RepositoryModel
 
@@ -11,26 +11,54 @@ struct MergeBanner: View {
         let conflicts = repo.conflictedFiles.count
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
-            (Text("Merging branch '") + link(state?.source ?? "") + Text("' into '") + link(repo.headBranch ?? "HEAD")
-                + Text(conflicts > 0 ? "'. Fix \(conflicts) conflict\(conflicts == 1 ? "" : "s") and then continue"
-                                     : "'. All conflicts are fixed, commit to finish the merge"))
+            (title(state) + Text(conflicts > 0 ? ". Fix \(conflicts) conflict\(conflicts == 1 ? "" : "s") and then continue"
+                                               : state?.kind == .merge ? ". All conflicts are fixed, commit to finish the merge"
+                                               : ". Continue when ready"))
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
-            Button("Abort") { Task { await repo.abortMerge() } }
+            Button("Abort") { Task { await repo.abortOperation() } }
                 .disabled(repo.isBusy)
-            Button("Resolve") {
-                // 跳到下一个冲突文件；没有冲突时聚焦到提交区。
-                repo.section = .changes
-                if let next = repo.conflictedFiles.first { repo.selectedChangeIDs = [next.id] }
+            if let kind = state?.kind, kind.canSkip {
+                Button("Skip") { Task { await repo.skipOperation() } }
+                    .disabled(repo.isBusy)
             }
-            .disabled(repo.isBusy)
+            if let kind = state?.kind, kind != .merge {
+                Button("Continue") { Task { await repo.continueOperation() } }
+                    .disabled(repo.isBusy || conflicts > 0)
+            }
+            if conflicts > 0 || state?.kind == .merge {
+                Button("Resolve") {
+                    // 跳到下一个冲突文件；没有冲突时聚焦到提交区。
+                    repo.section = .changes
+                    if let next = repo.conflictedFiles.first { repo.selectedChangeIDs = [next.id] }
+                }
+                .disabled(repo.isBusy)
+            }
         }
         .font(.system(size: 13))
         .controlSize(.small)
         .padding(.horizontal, 12)
         .frame(height: 30)
         .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
+    }
+
+    private func title(_ state: RepositoryModel.MergeState?) -> Text {
+        let source = state?.source ?? "", target = state?.target ?? repo.headBranch ?? "HEAD"
+        let progress = state.flatMap { state in state.step.flatMap { step in state.total.map { " (\(step)/\($0))" } } } ?? ""
+        switch state?.kind {
+        case .rebase?:
+            return Text("Rebasing '") + link(repo.mergeState?.theirs?.subject ?? source) + Text("' onto '") + link(target)
+                + Text("'" + progress)
+        case .cherryPick?:
+            return Text("Cherry-picking commit '") + link(source) + Text("' into '") + link(target) + Text("'")
+        case .revert?:
+            return Text("Reverting commit '") + link(source) + Text("' in '") + link(target) + Text("'")
+        case .applyMailbox?:
+            return Text("Applying patches to '") + link(target) + Text("'" + progress)
+        default:
+            return Text("Merging branch '") + link(source) + Text("' into '") + link(target) + Text("'")
+        }
     }
 
     private func link(_ text: String) -> Text {
@@ -41,7 +69,7 @@ struct MergeBanner: View {
 /// Merge 弹窗：Merge / Into / Merge Type，预判会冲突时左下角给出提示。
 struct MergeSheet: View {
     @ObservedObject var repo: RepositoryModel
-    let ref: BranchRef
+    let ref: RepositoryModel.Target
     @State private var type = MergeType.default
     @State private var willConflict: Bool?
 
@@ -52,7 +80,7 @@ struct MergeSheet: View {
             Task { await repo.merge(ref, type: type) }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                FieldRow(label: "Merge") { branchLabel(ref.name) }
+                FieldRow(label: "Merge") { branchLabel(ref.label) }
                 FieldRow(label: "Into") { branchLabel(repo.headBranch ?? "HEAD") }
                 FieldRow(label: "Merge Type") {
                     Picker("", selection: $type) {
@@ -104,7 +132,7 @@ struct ConflictView: View {
                     Toggle("", isOn: $useTheirs).labelsHidden().padding(.leading, 12)
                     Spacer(minLength: 60)
                     Toggle("", isOn: $useOurs).labelsHidden().padding(.trailing, 12)
-                    card(branch: repo.headBranch ?? "HEAD", change: file.conflictChange(ours: true), commit: state?.ours, selected: useOurs)
+                    card(branch: state?.target ?? repo.headBranch ?? "HEAD", change: file.conflictChange(ours: true), commit: state?.ours, selected: useOurs)
                 }
             }
             .padding(.horizontal, 24)
@@ -119,7 +147,7 @@ struct ConflictView: View {
                     Button("Merge in External Tool") { Task { await repo.openExternalMergeTool(file) } }
                         .disabled(repo.isBusy)
                 } else if useTheirs || useOurs {
-                    Button("Choose '\(useTheirs ? state?.source ?? "Theirs" : repo.headBranch ?? "HEAD")'") {
+                    Button("Choose '\(useTheirs ? state?.source ?? "Theirs" : state?.target ?? repo.headBranch ?? "HEAD")'") {
                         Task { await repo.resolve(file, using: useTheirs ? .theirs : .ours) }
                     }
                     .disabled(repo.isBusy)
@@ -211,7 +239,7 @@ struct MergeToolSheet: View {
             if let conflict {
                 HStack(spacing: 8) {
                     sideHeader(.theirs, title: repo.mergeState?.source ?? "Theirs", commit: repo.mergeState?.theirs)
-                    sideHeader(.ours, title: repo.headBranch ?? "HEAD", commit: repo.mergeState?.ours)
+                    sideHeader(.ours, title: repo.mergeState?.target ?? repo.headBranch ?? "HEAD", commit: repo.mergeState?.ours)
                     navigator
                 }
                 .padding(.horizontal, 10)

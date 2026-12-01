@@ -66,6 +66,8 @@ struct SidebarView: View {
     @ObservedObject var repo: RepositoryModel
     @State private var branchesExpanded = true
     @State private var remotesExpanded = true
+    @State private var tagsExpanded = false
+    @State private var stashesExpanded = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -164,7 +166,17 @@ struct SidebarView: View {
                 } label: { groupTitle("Branches") }
                 DisclosureGroup(isExpanded: $remotesExpanded) {
                     ForEach(BranchTree.remotes(repo.branches, remotes: repo.remotes)) { BranchNodeView(node: $0, repo: repo) }
-                } label: { groupTitle("Remotes") }
+                } label: { groupTitle("Remotes").contextMenu { Button("Add New Remote…") { repo.sheet = .remote(nil) } } }
+                DisclosureGroup(isExpanded: $tagsExpanded) {
+                    ForEach(repo.tags) { TagRow(tag: $0).tag($0.id) }
+                } label: { groupTitle("Tags") }
+                DisclosureGroup(isExpanded: $stashesExpanded) {
+                    ForEach(repo.stashes) { StashRow(stash: $0).tag("stash:" + $0.sha) }
+                } label: {
+                    groupTitle("Stashes").contextMenu {
+                        Button("Save Stash…") { repo.sheet = .saveStash([]) }.disabled(repo.status.all.isEmpty || repo.isBusy)
+                    }
+                }
             } else {
                 let matches = repo.branches.filter { $0.name.localizedCaseInsensitiveContains(filter) }
                 DisclosureGroup(isExpanded: $branchesExpanded) {
@@ -173,6 +185,14 @@ struct SidebarView: View {
                 DisclosureGroup(isExpanded: $remotesExpanded) {
                     ForEach(matches.filter(\.isRemote)) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
                 } label: { groupTitle("Remotes") }
+                DisclosureGroup(isExpanded: $tagsExpanded) {
+                    ForEach(repo.tags.filter { $0.name.localizedCaseInsensitiveContains(filter) }) { TagRow(tag: $0).tag($0.id) }
+                } label: { groupTitle("Tags") }
+                DisclosureGroup(isExpanded: $stashesExpanded) {
+                    ForEach(repo.stashes.filter { $0.message.localizedCaseInsensitiveContains(filter) }) {
+                        StashRow(stash: $0).tag("stash:" + $0.sha)
+                    }
+                } label: { groupTitle("Stashes") }
             }
         }
         .listStyle(.sidebar)
@@ -180,26 +200,20 @@ struct SidebarView: View {
         .font(.system(size: 13))
         .contextMenu(forSelectionType: String.self) { ids in
             if let ref = ref(ids.first) {
-                Button(ref.isRemote ? "Checkout \(ref.name)…" : "Checkout \(ref.name)") { Task { await repo.checkout(ref) } }
-                    .disabled(ref.isHead || repo.isBusy)
-                if ref.isHead {
-                    Divider()
-                    Button("Push…") { repo.sheet = .push }
-                    Button("Pull…") { repo.sheet = .pull }
-                } else if let current = repo.headBranch {
-                    Divider()
-                    // 与 Fork 一致：把这个分支合并进当前分支。
-                    Button("Merge into '\(current)'…") { repo.sheet = .merge(ref) }
-                        .disabled(repo.isBusy || repo.isMerging)
-                }
-                Divider()
-                Button("Copy Branch Name") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(ref.isRemote ? ref.branchName : ref.name, forType: .string)
-                }
+                BranchMenu(repo: repo, ref: ref)
+            } else if let tag = tag(ids.first) {
+                TagMenu(repo: repo, tag: tag)
+            } else if let stash = stash(ids.first) {
+                Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
+                Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
+                Button("Delete '\(stash.title)'…") { Task { await repo.deleteStash(stash) } }.disabled(repo.isBusy)
             }
         } primaryAction: { ids in
-            if let ref = ref(ids.first) { Task { await repo.checkout(ref) } }
+            if let ref = ref(ids.first) {
+                Task { await repo.checkout(ref) }
+            } else if let stash = stash(ids.first) {
+                repo.sheet = .applyStash(stash)
+            }
         }
     }
 
@@ -212,9 +226,155 @@ struct SidebarView: View {
         return repo.branches.first { $0.fullName == id }
     }
 
+    private func tag(_ id: String?) -> TagRef? {
+        guard let id else { return nil }
+        return repo.tags.first { $0.id == id }
+    }
+
+    private func stash(_ id: String?) -> StashEntry? {
+        guard let id, id.hasPrefix("stash:") else { return nil }
+        return repo.stashes.first { $0.sha == id.dropFirst(6) }
+    }
+
     private func select(_ id: String?) {
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
+        if let tag = tag(id) { repo.reveal(sha: tag.sha) }
+    }
+}
+
+/// Fork 的分支右键菜单（本地分支、当前分支、远程分支）。
+struct BranchMenu: View {
+    @ObservedObject var repo: RepositoryModel
+    let ref: BranchRef
+
+    var body: some View {
+        let busy = repo.isBusy
+        let current = repo.headBranch
+        let canIntegrate = current != nil && !ref.isHead && !busy && !repo.isMerging
+        if ref.isRemote {
+            Button("Checkout…") { Task { await repo.checkout(ref) } }.disabled(busy)
+            if let current {
+                Button("Pull into '\(current)'…") { repo.sheet = .pullFrom(ref) }.disabled(busy || repo.isMerging)
+            }
+        } else {
+            Button("Checkout…") { Task { await repo.checkout(ref) } }.disabled(ref.isHead || busy)
+            Divider()
+            if let upstream = repo.upstreamRemote(of: ref) {
+                Button("Fast-Forward to '\(upstream.name)'") { Task { await repo.fastForward(ref) } }
+                    .disabled(busy || ref.behind == 0 || ref.ahead > 0)
+                if ref.isHead {
+                    Button("Pull '\(upstream.name)'") { Task { await repo.pull(remote: nil, branch: nil, rebase: false) } }
+                        .disabled(busy || repo.isMerging)
+                }
+            }
+            Button("Push to '\(pushRemote)'…") { repo.sheet = ref.isHead ? .push : .pushBranch(ref) }
+                .disabled(busy || repo.remotes.isEmpty)
+        }
+        Divider()
+        Button("Merge into '\(current ?? "HEAD")'…") { repo.sheet = .merge(repo.target(ref)) }.disabled(!canIntegrate)
+        Button("Rebase on '\(ref.name)'…") { repo.sheet = .rebase(repo.target(ref)) }.disabled(!canIntegrate)
+        Button("Interactively Rebase on '\(ref.name)'…") { repo.sheet = .interactiveRebase(repo.target(ref)) }
+            .disabled(!canIntegrate)
+        Divider()
+        Button("New Branch…") { repo.sheet = .newBranch(repo.target(ref)) }.disabled(busy)
+        Button("New Tag…") { repo.sheet = .newTag(repo.target(ref)) }.disabled(busy)
+        Divider()
+        if ref.isRemote {
+            Button("Delete '\(ref.name)'…") {
+                let alert = NSAlert()
+                alert.messageText = "Delete remote branch '\(ref.name)'?"
+                alert.informativeText = "The branch will be deleted from the remote repository."
+                alert.addButton(withTitle: "Delete")
+                alert.addButton(withTitle: "Cancel")
+                alert.buttons.first?.hasDestructiveAction = true
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                Task { await repo.deleteRemoteBranch(ref) }
+            }
+            .disabled(busy)
+        } else {
+            Menu("Tracking") {
+                Button("Remove tracking reference") { Task { await repo.setUpstream(ref, to: nil) } }
+                    .disabled(ref.upstream == nil)
+                Divider()
+                ForEach(repo.remoteBranches) { remote in
+                    Toggle(remote.name, isOn: Binding(get: { ref.upstream == remote.name && !ref.upstreamGone },
+                                                       set: { _ in Task { await repo.setUpstream(ref, to: remote) } }))
+                }
+            }
+            .disabled(busy)
+            Button("Rename…") { repo.sheet = .renameBranch(ref) }.disabled(busy)
+            Button("Delete…") { repo.sheet = .deleteBranch(ref) }.disabled(ref.isHead || busy)
+        }
+        Divider()
+        Button("Copy Branch Name") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(ref.isRemote ? ref.branchName : ref.name, forType: .string)
+        }
+    }
+
+    private var pushRemote: String {
+        repo.upstreamRemote(of: ref)?.remote ?? (repo.remotes.contains("origin") ? "origin" : repo.remotes.first ?? "origin")
+    }
+}
+
+/// Fork 的标签右键菜单。
+struct TagMenu: View {
+    @ObservedObject var repo: RepositoryModel
+    let tag: TagRef
+
+    var body: some View {
+        let busy = repo.isBusy
+        let current = repo.headBranch
+        let canIntegrate = current != nil && !busy && !repo.isMerging
+        Button("Checkout Commit…") { Task { await repo.checkoutDetached(repo.target(tag)) } }.disabled(busy)
+        ForEach(repo.remotes, id: \.self) { remote in
+            Button("Push to '\(remote)'…") { Task { await repo.pushTag(tag, to: remote) } }.disabled(busy)
+        }
+        Divider()
+        Button("Merge into '\(current ?? "HEAD")'…") { repo.sheet = .merge(repo.target(tag)) }.disabled(!canIntegrate)
+        Button("Rebase on '\(tag.name)'…") { repo.sheet = .rebase(repo.target(tag)) }.disabled(!canIntegrate)
+        Button("Interactively Rebase on '\(tag.name)'…") { repo.sheet = .interactiveRebase(repo.target(tag)) }.disabled(!canIntegrate)
+        Divider()
+        Button("New Branch…") { repo.sheet = .newBranch(repo.target(tag)) }.disabled(busy)
+        Button("New Tag…") { repo.sheet = .newTag(repo.target(tag)) }.disabled(busy)
+        Divider()
+        Button("Delete…") { repo.sheet = .deleteTag(tag) }.disabled(busy)
+        Divider()
+        Button("Copy Tag Name") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(tag.name, forType: .string)
+        }
+    }
+}
+
+private struct TagRow: View {
+    let tag: TagRef
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "tag").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 18)
+            Text(tag.name).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .frame(height: 16)
+        .foregroundStyle(.primary)
+        .help(tag.annotated && !tag.subject.isEmpty ? "\(tag.name)\n\(tag.subject)" : tag.name)
+    }
+}
+
+private struct StashRow: View {
+    let stash: StashEntry
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "archivebox").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 18)
+            Text(stash.title).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .frame(height: 16)
+        .foregroundStyle(.primary)
+        .help(stash.ref + "  " + stash.message)
     }
 }
 
@@ -241,6 +401,17 @@ private struct BranchNodeView: View {
                     Text(node.name).lineLimit(1)
                 }
                 .foregroundStyle(.primary)
+                .contextMenu {
+                    // Fork 的远程右键菜单。
+                    if node.isRemoteRoot {
+                        Button("Fetch \(node.name)…") { Task { await repo.fetch(remote: node.name) } }.disabled(repo.isBusy)
+                        Divider()
+                        Button("Edit \(node.name)…") { repo.sheet = .remote(node.name) }.disabled(repo.isBusy)
+                        Button("Delete \(node.name)…") { Task { await repo.deleteRemote(node.name) } }.disabled(repo.isBusy)
+                        Divider()
+                        Button("Add New Remote…") { repo.sheet = .remote(nil) }
+                    }
+                }
             }
         } else if let ref = node.ref {
             BranchRow(ref: ref, title: node.name, repo: repo).tag(ref.fullName)
