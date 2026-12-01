@@ -93,23 +93,52 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     private static let frameKey = "TwigLastWindowFrame"
 
     private func restoreFrame(_ window: NSWindow) {
-        if AppDelegate.shared.quiet {
-            window.setFrame(NSRect(x: -12000, y: 80, width: 1400, height: 880), display: false)
-        } else if let front = Self.frontmost?.window {
-            window.setFrame(front.frame, display: false)
-            window.setFrameTopLeftPoint(NSPoint(x: front.frame.minX + 28, y: front.frame.maxY - 28))
+        // 挂上内容视图后窗口会被缩成分栏视图的默认大小，这里总是显式设定尺寸。
+        let frame: NSRect
+        if let front = Self.frontmost?.window {
+            let base = Self.fitted(front.frame, minSize: window.minSize, screen: front.screen)
+            frame = Self.fitted(base.offsetBy(dx: 28, dy: -28), minSize: window.minSize, screen: front.screen)
         } else if let saved = UserDefaults.standard.string(forKey: Self.frameKey) {
-            window.setFrame(NSRectFromString(saved), display: false)
+            frame = Self.fitted(NSRectFromString(saved), minSize: window.minSize, screen: nil)
         } else {
-            window.center()
+            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let size = Self.defaultSize
+            frame = Self.fitted(NSRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
+                                       width: size.width, height: size.height),
+                                minSize: window.minSize, screen: nil)
         }
+        if AppDelegate.shared.quiet {
+            // 自检：保持真实尺寸计算，只把窗口移到屏幕外。
+            window.setFrame(NSRect(origin: NSPoint(x: -12000, y: 80), size: frame.size), display: false)
+        } else {
+            window.setFrame(frame, display: false)
+        }
+    }
+
+    static let defaultSize = NSSize(width: 1280, height: 820)
+
+    /// 把窗口尺寸限制在最小尺寸与屏幕可见区域之间，并保证窗口落在屏幕内。
+    static func fitted(_ rect: NSRect, minSize: NSSize, screen: NSScreen?) -> NSRect {
+        let target = screen ?? NSScreen.screens.first { $0.visibleFrame.intersects(rect) } ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = target?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var result = rect
+        if result.width < minSize.width || result.height < minSize.height {
+            result.size = NSSize(width: max(defaultSize.width, minSize.width), height: max(defaultSize.height, minSize.height))
+            result.origin = NSPoint(x: rect.minX, y: rect.maxY - result.height)
+        }
+        result.size.width = min(result.width, visible.width)
+        result.size.height = min(result.height, visible.height)
+        result.origin.x = min(max(result.minX, visible.minX), visible.maxX - result.width)
+        result.origin.y = min(max(result.minY, visible.minY), visible.maxY - result.height)
+        return result
     }
 
     func windowDidEndLiveResize(_ notification: Notification) { saveFrame() }
     func windowDidMove(_ notification: Notification) { saveFrame() }
 
     private func saveFrame() {
-        guard let window else { return }
+        guard let window, !AppDelegate.shared.quiet,
+              window.frame.width >= window.minSize.width, window.frame.height >= window.minSize.height else { return }
         UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.frameKey)
     }
 
