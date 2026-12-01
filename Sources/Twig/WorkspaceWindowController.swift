@@ -36,7 +36,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         super.init(window: window)
 
         let split = NSSplitViewController()
-        let sidebarHost = NSHostingController(rootView: SidebarContainer(workspace: workspace))
+        let sidebarHost = NSHostingController(rootView: SidebarContainer(workspace: workspace) { [weak self] path in
+            guard let self else { return }
+            AppDelegate.shared.open(OpenRequest(paths: [path], placement: .currentWindow), into: self)
+        })
         sidebarHost.sizingOptions = []
         let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = 220
@@ -94,18 +97,20 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     private func restoreFrame(_ window: NSWindow) {
         // 挂上内容视图后窗口会被缩成分栏视图的默认大小，这里总是显式设定尺寸。
+        // 新窗口开在鼠标所在的屏幕（从其他应用点开时，就是用户正在操作的那块屏幕）。
+        let screen = Self.screenUnderMouse
         let frame: NSRect
-        if let front = Self.frontmost?.window {
+        if let front = Self.frontmost?.window, front.screen == screen || screen == nil {
             let base = Self.fitted(front.frame, minSize: window.minSize, screen: front.screen)
             frame = Self.fitted(base.offsetBy(dx: 28, dy: -28), minSize: window.minSize, screen: front.screen)
         } else if let saved = UserDefaults.standard.string(forKey: Self.frameKey) {
-            frame = Self.fitted(NSRectFromString(saved), minSize: window.minSize, screen: nil)
+            frame = Self.moved(NSRectFromString(saved), to: screen, minSize: window.minSize)
         } else {
-            let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let visible = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let size = Self.defaultSize
             frame = Self.fitted(NSRect(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2,
                                        width: size.width, height: size.height),
-                                minSize: window.minSize, screen: nil)
+                                minSize: window.minSize, screen: screen)
         }
         if AppDelegate.shared.quiet {
             // 自检：保持真实尺寸计算，只把窗口移到屏幕外。
@@ -113,6 +118,22 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         } else {
             window.setFrame(frame, display: false)
         }
+    }
+
+    static var screenUnderMouse: NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+    }
+
+    /// 把上次保存的窗口位置换算到目标屏幕：保持尺寸与相对位置；同一块屏幕则原样使用。
+    static func moved(_ saved: NSRect, to screen: NSScreen?, minSize: NSSize) -> NSRect {
+        guard let screen, !screen.visibleFrame.intersects(saved) else { return fitted(saved, minSize: minSize, screen: screen) }
+        let source = NSScreen.screens.first { $0.visibleFrame.intersects(saved) }?.visibleFrame ?? saved
+        let target = screen.visibleFrame
+        var rect = saved
+        rect.origin.x = target.minX + (saved.minX - source.minX)
+        rect.origin.y = target.minY + (saved.minY - source.minY)
+        return fitted(rect, minSize: minSize, screen: screen)
     }
 
     static let defaultSize = NSSize(width: 1280, height: 820)

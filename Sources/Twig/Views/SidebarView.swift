@@ -3,12 +3,60 @@ import TwigCore
 
 struct SidebarContainer: View {
     @ObservedObject var workspace: WorkspaceModel
+    var onOpen: (String) -> Void = { _ in }
 
     var body: some View {
         if let repo = workspace.selected {
             SidebarView(repo: repo).id(repo.id)
         } else {
-            Color.clear
+            RepositoryManagerSidebar(onOpen: onOpen)
+        }
+    }
+}
+
+/// 空窗口的侧边栏（Fork 的 Repository Manager）：Recent 为最近打开的仓库，Repositories 为打开过的全部仓库（按名称排序）。
+struct RepositoryManagerSidebar: View {
+    let onOpen: (String) -> Void
+    @State private var paths = Recents.paths
+    @State private var recentExpanded = true
+    @State private var repositoriesExpanded = true
+
+    var body: some View {
+        List {
+            DisclosureGroup(isExpanded: $recentExpanded) {
+                ForEach(paths.prefix(8), id: \.self) { row($0) }
+            } label: { title("Recent") }
+            DisclosureGroup(isExpanded: $repositoriesExpanded) {
+                ForEach(paths.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending }, id: \.self) { row($0) }
+            } label: { title("Repositories") }
+        }
+        .listStyle(.sidebar)
+        .environment(\.sidebarRowSize, .small)
+        .onAppear { paths = Recents.paths }
+    }
+
+    private func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    private func title(_ text: String) -> some View {
+        Text(text).font(.system(size: 13, weight: .bold)).foregroundStyle(.primary)
+    }
+
+    private func row(_ path: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder").font(.system(size: 12)).frame(width: 18)
+            Text(name(path)).lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(.primary)
+        .help((path as NSString).abbreviatingWithTildeInPath)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onOpen(path) }
+        .contextMenu {
+            Button("Open") { onOpen(path) }
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+            Divider()
+            Button("Remove from List") { Recents.remove(path); paths = Recents.paths }
         }
     }
 }
@@ -138,6 +186,11 @@ struct SidebarView: View {
                     Divider()
                     Button("Push…") { repo.sheet = .push }
                     Button("Pull…") { repo.sheet = .pull }
+                } else if let current = repo.headBranch {
+                    Divider()
+                    // 与 Fork 一致：把这个分支合并进当前分支。
+                    Button("Merge into '\(current)'…") { repo.sheet = .merge(ref) }
+                        .disabled(repo.isBusy || repo.isMerging)
                 }
                 Divider()
                 Button("Copy Branch Name") {
@@ -227,14 +280,16 @@ private struct BranchRow: View {
                     FunnelShape()
                         .stroke(filtered ? Color.accentColor : Color.primary,
                                 style: StrokeStyle(lineWidth: 1.1, lineJoin: .round))
-                        .frame(width: 10, height: 11)
-                        .frame(width: 16, height: 18)
+                        .frame(width: 8, height: 9)
+                        .frame(width: 14, height: 14)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(filtered ? "Remove from filter" : "Filter commits by this branch")
             }
         }
+        // 固定内容高度：悬停出现漏斗时行高不变，避免列表抖动。
+        .frame(height: 16)
         .font(.system(size: 13))
         // 显式用主色：侧边栏列表在窗口非活跃时会把可选行灰显，Fork 不会。
         .foregroundStyle(.primary)

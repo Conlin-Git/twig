@@ -6,7 +6,7 @@ enum MainMenu {
         let main = NSMenu()
 
         let app = submenu(main, "Twig")
-        app.addItem(withTitle: "About Twig", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        item(app, "About Twig", #selector(AppDelegate.showAbout(_:)), "")
         item(app, "Check for Updates…", #selector(AppDelegate.checkForUpdates(_:)), "")
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Twig", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")

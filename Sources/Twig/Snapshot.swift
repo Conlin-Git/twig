@@ -32,12 +32,20 @@ enum Snapshot {
             sheet = arguments[sheetIndex + 1]
             arguments.removeSubrange(sheetIndex...(sheetIndex + 1))
         }
+        var mergeBranch: String?
+        if let mergeIndex = arguments.firstIndex(of: "--merge"), mergeIndex + 1 < arguments.count {
+            mergeBranch = arguments[mergeIndex + 1]
+            arguments.removeSubrange(mergeIndex...(mergeIndex + 1))
+        }
         AppDelegate.shared.quiet = true
         let targets = arguments.filter { !$0.hasPrefix("-") }
         let urls = targets.compactMap { $0.contains("://") ? URL(string: $0) : nil }
         let paths = targets.filter { !$0.contains("://") }
         if !paths.isEmpty { AppDelegate.shared.open(OpenRequest(paths: paths, placement: .newWindow)) }
         if !urls.isEmpty { AppDelegate.shared.application(NSApp, open: urls) }
+        // 不给仓库时截空状态窗口；--about 额外截关于窗口。
+        if targets.isEmpty { AppDelegate.shared.showWelcome(nil) }
+        if arguments.contains("--about") { AboutWindowController.shared.show() }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             if CommandLine.arguments.contains("--exercise"), let repo = WorkspaceWindowController.all.first?.workspace.selected {
@@ -45,6 +53,18 @@ enum Snapshot {
             }
             for controller in WorkspaceWindowController.all {
                 guard let repo = controller.workspace.selected else { continue }
+                if let mergeBranch, let ref = repo.branches.first(where: { $0.name == mergeBranch }) {
+                    await repo.merge(ref, type: .default)
+                    if arguments.contains("--merge-exercise"), let file = repo.conflictedFiles.first {
+                        await repo.resolve(file, using: .theirs)
+                        print("  resolved \(file.path) with theirs: conflicts=\(repo.conflictedFiles.count) staged=\(repo.status.staged.map(\.path))")
+                        await repo.commit()
+                        let log = (try? await Git.run(["log", "-1", "--format=%P%n%B"], in: repo.directory).text) ?? ""
+                        print("  after commit: merging=\(repo.isMerging) failure=\(repo.failure?.message ?? "none") log=\(log.replacingOccurrences(of: "\n", with: "⏎"))")
+                    }
+                    print("  merge \(mergeBranch): merging=\(repo.isMerging) conflicts=\(repo.conflictedFiles.map(\.path)) failure=\(repo.failure?.title ?? "none")")
+                    repo.failure = nil
+                }
                 if commits { repo.section = .commits }
                 if let collapse {
                     print("  collapse target '\(collapse)': commits=\(repo.commits.count) merges=\(repo.commits.filter { $0.parents.count > 1 }.map(\.subject))")
@@ -58,6 +78,9 @@ enum Snapshot {
                 case "pull": repo.sheet = .pull
                 case "push": repo.sheet = .push
                 case "track": if let ref = repo.branches.first(where: \.isRemote) { repo.sheet = .checkoutRemote(ref) }
+                case "mergetool": if let file = repo.conflictedFiles.first { repo.sheet = .mergeTool(file) }
+                case let name? where name.hasPrefix("merge:"):
+                    if let ref = repo.branches.first(where: { $0.name == name.dropFirst(6) }) { repo.sheet = .merge(ref) }
                 default: break
                 }
                 if let select {
@@ -89,9 +112,14 @@ enum Snapshot {
                         .write(to: URL(fileURLWithPath: "\(output)-\(number + 1)-sheet.png"))
                 }
             }
+            if let window = AboutWindowController.shared.window, let view = window.contentView?.superview,
+               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(output)-about.png"))
+            }
             fflush(stdout)
             // 有弹窗时 terminate 会被挂起的 sheet 拦住，直接退出。
-            if sheet != nil { exit(0) }
+            if sheet != nil || WorkspaceWindowController.all.contains(where: { $0.window?.attachedSheet != nil }) { exit(0) }
             NSApp.terminate(nil)
         }
         return true

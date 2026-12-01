@@ -27,7 +27,7 @@ public enum StatusParser {
                 continue
             }
             if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") {
-                status.unstaged.append(FileChange(path: path, kind: .conflicted, staged: false))
+                status.unstaged.append(FileChange(path: path, kind: .conflicted, staged: false, conflictCode: String([x, y])))
                 continue
             }
             if x != " " {

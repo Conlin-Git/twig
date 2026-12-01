@@ -16,7 +16,29 @@ struct WorkspaceContentView: View {
             if let repo = workspace.selected {
                 RepositoryContentView(repo: repo).id(repo.id)
             } else {
-                Text("No repository").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Fork 的空状态：一个 “Repository Manager” 标签 + 居中的灰色标志。
+                HStack(spacing: 6) {
+                    Text("Repository Manager")
+                        .font(.system(size: 12))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 26)
+                        .background(Capsule().fill(Color.primary.opacity(0.13)))
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                    Button(action: onAddRepository) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13))
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(Color.primary.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open repository (⌘O)")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                Divider()
+                TwigLogo(size: 112)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .textBackgroundColor))
             }
         }
     }
@@ -26,7 +48,11 @@ struct RepositoryContentView: View {
     @ObservedObject var repo: RepositoryModel
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if repo.isMerging {
+                MergeBanner(repo: repo)
+                Divider()
+            }
             switch repo.section {
             case .changes: ChangesView(repo: repo)
             case .commits: CommitsView(repo: repo)
@@ -37,6 +63,8 @@ struct RepositoryContentView: View {
             case .push: PushSheet(repo: repo)
             case .pull: PullSheet(repo: repo)
             case .checkoutRemote(let ref): CheckoutRemoteSheet(repo: repo, ref: ref)
+            case .merge(let ref): MergeSheet(repo: repo, ref: ref)
+            case .mergeTool(let file): MergeToolSheet(repo: repo, file: file)
             }
         }
         .sheet(item: $repo.failure) { failure in
@@ -143,7 +171,10 @@ struct ActivityView: View {
             if let repo = workspace.selected {
                 ActivityContent(repo: repo).id(repo.id)
             } else {
-                Text("Twig").foregroundStyle(.secondary)
+                VStack(spacing: 1) {
+                    Text("Welcome to Twig!").font(.system(size: 13, weight: .bold))
+                    Text("Open a repository to start").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
         }
         .frame(width: 300, height: 40)

@@ -64,6 +64,26 @@ final class TwigCoreTests: XCTestCase {
         XCTAssertEqual(rows.map(\.usedColumns), [2, 2, 2])
     }
 
+    func testConflictParseAndResolve() {
+        let text = "a\n<<<<<<< HEAD\nmine\n||||||| base\nold\n=======\ntheirs\n>>>>>>> feature\nb\n"
+        let file = ConflictFile.parse(text)
+        XCTAssertEqual(file.conflictCount, 1)
+        XCTAssertEqual(file.segments[1], .conflict(ours: ["mine"], theirs: ["theirs"]))
+        XCTAssertNil(file.resolved([:]))
+        XCTAssertEqual(file.resolved([0: [.theirs]]), "a\ntheirs\nb\n")
+        XCTAssertEqual(file.resolved([0: [.ours, .theirs]]), "a\nmine\ntheirs\nb\n")
+    }
+
+    func testMergeMessageAndConflictStatus() {
+        XCTAssertEqual(MergeMessage.source(from: "Merge branch 'feature/x' into master\n\n# Conflicts:"), "feature/x")
+        XCTAssertEqual(MergeMessage.source(from: "Merge remote-tracking branch 'origin/dev'"), "origin/dev")
+        XCTAssertNil(MergeMessage.source(from: "Squashed commit of the following:"))
+        let status = StatusParser.parse(Data("UU a.txt\0UD b.txt\0".utf8))
+        XCTAssertEqual(status.unstaged.map(\.conflictCode), ["UU", "UD"])
+        XCTAssertEqual(status.unstaged[1].conflictChange(ours: false), "deleted")
+        XCTAssertEqual(status.unstaged[1].conflictChange(ours: true), "modified")
+    }
+
     func testNameStatusParser() {
         let raw = "\nM\0a.txt\0R087\0old.txt\0new.txt\0A\0b/c.txt\0"
         let files = NameStatusParser.parse(Data(raw.utf8))

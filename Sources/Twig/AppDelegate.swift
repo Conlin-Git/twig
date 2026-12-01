@@ -6,7 +6,6 @@ import TwigCore
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = AppDelegate()
 
-    private var welcomeWindow: NSWindow?
     private var openedSomething = false
     /// 自检模式：不激活应用、窗口放到屏幕外，避免打扰正在使用电脑的人。
     var quiet = false
@@ -70,6 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let controller: WorkspaceWindowController
                 if let target {
                     controller = target
+                } else if let empty = WorkspaceWindowController.all.first(where: { $0.workspace.repositories.isEmpty }) {
+                    // 空状态窗口（Repository Manager）直接用来打开仓库，与 Fork 一致。
+                    controller = empty
                 } else if request.placement == .currentWindow, let front = WorkspaceWindowController.frontmost {
                     controller = front
                 } else {
@@ -78,7 +80,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.add(infos)
                 controller.showWindow(nil)
                 controller.window?.makeKeyAndOrderFront(nil)
-                welcomeWindow?.close()
                 if !quiet { NSApp.activate() }
             }
             if !errors.isEmpty { alert("Some folders could not be opened", errors.joined(separator: "\n")) }
@@ -123,29 +124,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 没有窗口时 ⌘T 等同于打开仓库。
     @objc func newWindowForTab(_ sender: Any?) { openRepository(sender) }
 
+    @objc func showAbout(_ sender: Any?) { AboutWindowController.shared.show() }
+
     @objc func checkForUpdates(_ sender: Any?) {
         Task { await Updater.shared.check(userInitiated: true) }
     }
 
+    /// 没有仓库时显示 Fork 式的空窗口：侧边栏 Recent / Repositories，内容区为 Repository Manager。
     @objc func showWelcome(_ sender: Any?) {
-        if let welcomeWindow {
-            welcomeWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-            return
-        }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
-                              styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: WelcomeView(
-            onOpen: { [weak self] in self?.openRepository(nil) },
-            onOpenRecent: { [weak self] path in self?.open(OpenRequest(paths: [path], placement: .newWindow)) }
-        ))
-        window.center()
-        welcomeWindow = window
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        let controller = WorkspaceWindowController.all.first { $0.workspace.repositories.isEmpty } ?? WorkspaceWindowController.make()
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        if !quiet { NSApp.activate() }
     }
 
     @objc func showCommandLineHelp(_ sender: Any?) {
@@ -161,58 +151,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               Command line:
               \(cli) /repo/a /repo/b
               """)
-    }
-}
-
-struct WelcomeView: View {
-    let onOpen: () -> Void
-    let onOpenRecent: (String) -> Void
-    @State private var recents = Recents.paths
-
-    var body: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 112, height: 112)
-                Text("Twig").font(.system(size: 28, weight: .semibold))
-                Text("A Fork-style Git client").foregroundStyle(.secondary)
-                Button("Open Repository…", action: onOpen)
-                    .controlSize(.large)
-                    .keyboardShortcut(.defaultAction)
-                    .padding(.top, 8)
-            }
-            .frame(width: 280)
-            .frame(maxHeight: .infinity)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Recent").font(.headline).padding(12)
-                if recents.isEmpty {
-                    Text("No recent repositories").foregroundStyle(.secondary).padding(12)
-                    Spacer()
-                } else {
-                    List(recents, id: \.self) { path in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text((path as NSString).lastPathComponent).font(.system(size: 13, weight: .medium))
-                            Text((path as NSString).abbreviatingWithTildeInPath)
-                                .font(.system(size: 11)).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.head)
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) { onOpenRecent(path) }
-                        .contextMenu {
-                            Button("Open") { onOpenRecent(path) }
-                            Button("Remove from List") { Recents.remove(path); recents = Recents.paths }
-                        }
-                    }
-                    .listStyle(.inset)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(width: 640, height: 420)
     }
 }

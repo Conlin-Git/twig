@@ -25,15 +25,21 @@ struct DiffHeader: View {
 struct DiffView: View {
     let lines: [DiffLine]
     var placeholder = "No file selected"
+    /// 超过这个行数的 diff 先不渲染，避免大文件（如锁文件、生成文件）卡住界面。
+    static let largeDiffLines = 15_000
+    @State private var showLarge = false
 
     var body: some View {
-        if lines.isEmpty {
+        if lines.count > Self.largeDiffLines, !showLarge {
+            VStack(spacing: 10) {
+                Text("This diff is large (\(lines.count.formatted()) lines)").foregroundStyle(.secondary)
+                Button("Show Diff") { showLarge = true }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor))
+        } else if lines.isEmpty {
             // Fork 在没有可显示的 diff 时只显示一个灰色的应用标志。
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 112, height: 112)
-                .saturation(0)
-                .opacity(0.25)
+            TwigLogo(size: 112)
                 .help(placeholder)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .textBackgroundColor))
