@@ -1,0 +1,36 @@
+#!/bin/bash
+# Twig 命令行：在一个 Twig 窗口中以标签页打开一个或多个仓库。
+#   twig [-c|--current-window] [仓库路径...]     不传路径时打开当前目录
+set -euo pipefail
+placement=new
+paths=()
+for arg in "$@"; do
+    case "$arg" in
+        -c|--current-window) placement=current ;;
+        -h|--help)
+            echo "用法：twig [-c|--current-window] [仓库路径...]"
+            echo "  默认在一个新窗口中打开全部仓库；-c 加入最前面的 Twig 窗口。"
+            exit 0 ;;
+        *) paths+=("$arg") ;;
+    esac
+done
+[ ${#paths[@]} -eq 0 ] && paths=(".")
+
+urlencode() {
+    local LC_ALL=C string="$1" out="" char i
+    for (( i = 0; i < ${#string}; i++ )); do
+        char="${string:i:1}"
+        case "$char" in
+            [a-zA-Z0-9.~_/-]) out+="$char" ;;
+            *) out+=$(printf '%%%02X' $(( $(printf '%d' "'$char") & 255 ))) ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+query="window=$placement"
+for path in "${paths[@]}"; do
+    absolute=$(cd "$path" 2>/dev/null && pwd -P) || { echo "目录不存在：$path" >&2; exit 1; }
+    query+="&path=$(urlencode "$absolute")"
+done
+exec /usr/bin/open "twig://open?$query"

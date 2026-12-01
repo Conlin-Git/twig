@@ -1,0 +1,251 @@
+import AppKit
+import Combine
+import SwiftUI
+import TwigCore
+
+private extension NSToolbarItem.Identifier {
+    static let fetch = Self("twig.fetch")
+    static let pull = Self("twig.pull")
+    static let push = Self("twig.push")
+    static let activity = Self("twig.activity")
+}
+
+/// 一个窗口：左侧整高侧边栏，右侧工具栏 + 仓库标签栏 + 内容。
+@MainActor
+final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation {
+    private(set) static var all: [WorkspaceWindowController] = []
+
+    let workspace = WorkspaceModel()
+    private var cancellables: Set<AnyCancellable> = []
+    private var repoCancellable: AnyCancellable?
+
+    static var frontmost: WorkspaceWindowController? {
+        NSApp.orderedWindows.lazy.compactMap { $0.windowController as? WorkspaceWindowController }.first
+    }
+
+    static func make() -> WorkspaceWindowController {
+        let controller = WorkspaceWindowController()
+        all.append(controller)
+        return controller
+    }
+
+    private init() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        super.init(window: window)
+
+        let split = NSSplitViewController()
+        let sidebarHost = NSHostingController(rootView: SidebarContainer(workspace: workspace))
+        sidebarHost.sizingOptions = []
+        let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
+        sidebar.minimumThickness = 220
+        sidebar.maximumThickness = 460
+        sidebar.canCollapse = true
+        let contentHost = NSHostingController(rootView: WorkspaceContentView(workspace: workspace) { [weak self] in
+            self?.newWindowForTab(nil)
+        })
+        contentHost.sizingOptions = []
+        let content = NSSplitViewItem(viewController: contentHost)
+        content.minimumThickness = 620
+        split.addSplitViewItem(sidebar)
+        split.addSplitViewItem(content)
+        split.splitView.autosaveName = "TwigWorkspaceSplit"
+
+        window.contentViewController = split
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
+        window.tabbingMode = .disallowed
+        window.minSize = NSSize(width: 980, height: 600)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        let toolbar = NSToolbar(identifier: "TwigToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.centeredItemIdentifiers = [.activity]
+        window.toolbar = toolbar
+
+        restoreFrame(window)
+
+        workspace.$selectedID
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.bindSelectedRepository() }
+            .store(in: &cancellables)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private var selected: RepositoryModel? { workspace.selected }
+
+    private func bindSelectedRepository() {
+        guard let repo = selected else { window?.title = "Twig"; return }
+        window?.title = repo.info.title
+        window?.representedURL = repo.directory
+        repoCancellable = repo.objectWillChange
+            .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.window?.toolbar?.validateVisibleItems() }
+    }
+
+    // MARK: - 窗口位置
+
+    private static let frameKey = "TwigLastWindowFrame"
+
+    private func restoreFrame(_ window: NSWindow) {
+        if AppDelegate.shared.quiet {
+            window.setFrame(NSRect(x: -12000, y: 80, width: 1400, height: 880), display: false)
+        } else if let front = Self.frontmost?.window {
+            window.setFrame(front.frame, display: false)
+            window.setFrameTopLeftPoint(NSPoint(x: front.frame.minX + 28, y: front.frame.maxY - 28))
+        } else if let saved = UserDefaults.standard.string(forKey: Self.frameKey) {
+            window.setFrame(NSRectFromString(saved), display: false)
+        } else {
+            window.center()
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) { saveFrame() }
+    func windowDidMove(_ notification: Notification) { saveFrame() }
+
+    private func saveFrame() {
+        guard let window else { return }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.frameKey)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let repo = selected { Task { await repo.refresh() } }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        Self.all.removeAll { $0 === self }
+    }
+
+    // MARK: - 打开仓库
+
+    func add(_ infos: [RepositoryInfo]) {
+        workspace.add(infos)
+        Recents.add(infos.map(\.root.path))
+    }
+
+    /// 标签栏 “+” / ⌘T：选择仓库加入当前窗口。
+    override func newWindowForTab(_ sender: Any?) {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Open"
+        panel.message = "Choose repositories to open in this window"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self else { return }
+            AppDelegate.shared.open(OpenRequest(paths: panel.urls.map(\.path), placement: .currentWindow), into: self)
+        }
+    }
+
+    // MARK: - 菜单 / 工具栏动作
+
+    @objc func closeTab(_ sender: Any?) {
+        guard let repo = selected else { window?.performClose(sender); return }
+        workspace.close(repo.id)
+        if workspace.repositories.isEmpty { window?.performClose(sender) }
+    }
+
+    @objc func selectNextRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(1) }
+    @objc func selectPreviousRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(-1) }
+    @objc func showLocalChanges(_ sender: Any?) { selected?.section = .changes }
+    @objc func showAllCommits(_ sender: Any?) { selected?.section = .commits }
+    @objc func refresh(_ sender: Any?) { if let repo = selected { Task { await repo.refresh() } } }
+    @objc func fetch(_ sender: Any?) { if let repo = selected { Task { await repo.fetch() } } }
+    @objc func pull(_ sender: Any?) { selected?.sheet = .pull }
+    @objc func push(_ sender: Any?) { selected?.sheet = .push }
+    @objc func revealInFinder(_ sender: Any?) {
+        if let repo = selected { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
+    }
+
+    private func isEnabled(_ action: Selector?) -> Bool {
+        guard let action else { return true }
+        let repoActions: [Selector] = [#selector(fetch(_:)), #selector(pull(_:)), #selector(push(_:))]
+        if repoActions.contains(action) {
+            guard let repo = selected, !repo.isBusy else { return false }
+            if action == #selector(pull(_:)) || action == #selector(push(_:)) { return repo.headBranch != nil && !repo.remotes.isEmpty }
+            return !repo.remotes.isEmpty
+        }
+        if [#selector(refresh(_:)), #selector(showLocalChanges(_:)), #selector(showAllCommits(_:)),
+            #selector(revealInFinder(_:))].contains(action) {
+            return selected != nil
+        }
+        if [#selector(selectNextRepositoryTab(_:)), #selector(selectPreviousRepositoryTab(_:))].contains(action) {
+            return workspace.repositories.count > 1
+        }
+        return true
+    }
+
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool { isEnabled(item.action) }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(showLocalChanges(_:)) { menuItem.state = selected?.section == .changes ? .on : .off }
+        if menuItem.action == #selector(showAllCommits(_:)) { menuItem.state = selected?.section == .commits ? .on : .off }
+        return isEnabled(menuItem.action)
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.sidebarTrackingSeparator, .fetch, .pull, .push, .flexibleSpace, .activity, .flexibleSpace]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        switch identifier {
+        case .fetch: return button(identifier, "Fetch", "arrow.triangle.2.circlepath", #selector(fetch(_:)), "Fetch all remotes (⇧⌘F)")
+        case .pull: return button(identifier, "Pull", "arrow.down", #selector(pull(_:)), "Pull (⇧⌘L)")
+        case .push: return button(identifier, "Push", "arrow.up", #selector(push(_:)), "Push (⇧⌘P)")
+        case .activity:
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            let host = NSHostingView(rootView: ActivityView(workspace: workspace))
+            host.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 440),
+                                         host.heightAnchor.constraint(equalToConstant: 30)])
+            item.view = host
+            item.label = ""
+            item.visibilityPriority = .high
+            return item
+        default:
+            return nil
+        }
+    }
+
+    private func button(_ identifier: NSToolbarItem.Identifier, _ label: String, _ symbol: String,
+                        _ action: Selector, _ tip: String) -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.label = label
+        item.paletteLabel = label
+        item.toolTip = tip
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        item.target = self
+        item.action = action
+        item.isBordered = true
+        return item
+    }
+}
+
+enum Recents {
+    private static let key = "TwigRecentRepositories"
+
+    static var paths: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+
+    static func add(_ new: [String]) {
+        var list = paths.filter { !new.contains($0) }
+        list.insert(contentsOf: new, at: 0)
+        UserDefaults.standard.set(Array(list.prefix(30)), forKey: key)
+    }
+
+    static func remove(_ path: String) {
+        UserDefaults.standard.set(paths.filter { $0 != path }, forKey: key)
+    }
+}

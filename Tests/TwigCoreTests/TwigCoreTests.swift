@@ -1,0 +1,185 @@
+import XCTest
+@testable import TwigCore
+
+final class TwigCoreTests: XCTestCase {
+    func testStatusParser() {
+        let raw = "M  staged.txt\0 M src/edit.swift\0MM both.txt\0R  new.txt\0old.txt\0?? 中文/新文件.md\0UU conflict.txt\0 D gone.txt\0"
+        let status = StatusParser.parse(Data(raw.utf8))
+        XCTAssertEqual(status.staged.map(\.path), ["both.txt", "new.txt", "staged.txt"])
+        XCTAssertEqual(status.staged.first { $0.path == "new.txt" }?.oldPath, "old.txt")
+        XCTAssertEqual(status.staged.first { $0.path == "new.txt" }?.kind, .renamed)
+        XCTAssertEqual(status.unstaged.map(\.path), ["中文/新文件.md", "both.txt", "conflict.txt", "gone.txt", "src/edit.swift"])
+        XCTAssertEqual(status.unstaged.first { $0.path == "conflict.txt" }?.kind, .conflicted)
+        XCTAssertEqual(status.unstaged.first { $0.path == "gone.txt" }?.kind, .deleted)
+        XCTAssertEqual(status.changedPathCount, 7)
+    }
+
+    func testRefParser() {
+        let text = [
+            "refs/heads/master\u{1f}origin/master\u{1f}behind 3\u{1f} \u{1f}aaa",
+            "refs/heads/feature/x\u{1f}origin/feature/x\u{1f}ahead 1, behind 2\u{1f}*\u{1f}bbb",
+            "refs/heads/old\u{1f}origin/old\u{1f}gone\u{1f} \u{1f}ccc",
+            "refs/remotes/origin/HEAD\u{1f}\u{1f}\u{1f} \u{1f}ddd",
+            "refs/remotes/origin/feature/x\u{1f}\u{1f}\u{1f} \u{1f}eee",
+        ].joined(separator: "\n")
+        let refs = RefParser.parse(text)
+        XCTAssertEqual(refs.map(\.name), ["master", "feature/x", "old", "origin/feature/x"])
+        XCTAssertEqual(refs[0].behind, 3)
+        XCTAssertTrue(refs[1].isHead)
+        XCTAssertEqual(refs[1].ahead, 1)
+        XCTAssertEqual(refs[1].behind, 2)
+        XCTAssertTrue(refs[2].upstreamGone)
+        XCTAssertEqual(refs[3].remote, "origin")
+        XCTAssertEqual(refs[3].branchName, "feature/x")
+    }
+
+    func testLogParserAndRefLabels() {
+        let record = ["a1", "p1 p2", "Conlin", "c@x", "1700000000", "HEAD -> main, origin/main, origin/HEAD, tag: v1, dev", "【Feature】标题"]
+            .joined(separator: "\u{1f}")
+        let commits = LogParser.parse(Data((record + "\0").utf8), remotes: ["origin"])
+        XCTAssertEqual(commits.count, 1)
+        XCTAssertEqual(commits[0].parents, ["p1", "p2"])
+        XCTAssertEqual(commits[0].subject, "【Feature】标题")
+        XCTAssertEqual(commits[0].refs, [
+            RefLabel(name: "main", kind: .head), RefLabel(name: "origin/main", kind: .remote),
+            RefLabel(name: "v1", kind: .tag), RefLabel(name: "dev", kind: .local),
+        ])
+    }
+
+    func testNameStatusParser() {
+        let raw = "\nM\0a.txt\0R087\0old.txt\0new.txt\0A\0b/c.txt\0"
+        let files = NameStatusParser.parse(Data(raw.utf8))
+        XCTAssertEqual(files.map(\.path), ["a.txt", "b/c.txt", "new.txt"])
+        XCTAssertEqual(files.last?.oldPath, "old.txt")
+    }
+
+    func testDiffParser() {
+        let diff = """
+        diff --git a/f.txt b/f.txt
+        index 1..2 100644
+        --- a/f.txt
+        +++ b/f.txt
+        @@ -10,3 +10,3 @@ func
+         keep
+        -"nextId": 404062,
+        +"nextId": 404064,
+         end
+        \\ No newline at end of file
+
+        """
+        let lines = DiffParser.parse(diff)
+        XCTAssertEqual(lines.map(\.kind), [.hunk, .context, .removed, .added, .context, .meta])
+        XCTAssertEqual(lines[1].oldNumber, 10)
+        XCTAssertEqual(lines[2].oldNumber, 11)
+        XCTAssertNil(lines[2].newNumber)
+        XCTAssertEqual(lines[3].newNumber, 11)
+        XCTAssertEqual(lines[4].newNumber, 12)
+        XCTAssertEqual(lines[2].highlight, 15..<16)
+        XCTAssertEqual(lines[3].highlight, 15..<16)
+    }
+
+    func testCommitGraph() {
+        func commit(_ sha: String, _ parents: [String]) -> Commit {
+            Commit(sha: sha, parents: parents, author: "", email: "", date: Date(), refs: [], subject: sha)
+        }
+        // m 合并 b，b 与 a 都来自 r
+        let commits = [commit("m", ["a", "b"]), commit("b", ["r"]), commit("a", ["r"]), commit("r", [])]
+        let (rows, width) = CommitGraph.layout(commits)
+        XCTAssertEqual(width, 2)
+        XCTAssertEqual(rows.map(\.column), [0, 1, 0, 0])
+        XCTAssertEqual(rows[0].after, ["a", "b"])
+        XCTAssertEqual(rows[1].after, ["a", "r"])
+        XCTAssertEqual(rows[2].after, ["r", "r"])
+        XCTAssertEqual(rows[3].after, [])
+    }
+
+    func testFileTree() {
+        let files = [
+            FileChange(path: "src/components/a.vue", kind: .modified, staged: false),
+            FileChange(path: "src/b.ts", kind: .added, staged: false),
+            FileChange(path: "README.md", kind: .modified, staged: false),
+        ]
+        let rows = FileTree.rows(for: files)
+        XCTAssertEqual(rows.map(\.name), ["src", "components", "a.vue", "b.ts", "README.md"])
+        XCTAssertEqual(rows.map(\.depth), [0, 1, 2, 1, 0])
+        XCTAssertEqual(FileTree.rows(for: files, collapsed: ["src"]).map(\.name), ["src", "README.md"])
+    }
+
+    func testBranchTree() {
+        let refs = RefParser.parse([
+            "refs/heads/master\u{1f}\u{1f}\u{1f} \u{1f}a",
+            "refs/heads/feature/2026/x\u{1f}\u{1f}\u{1f}*\u{1f}b",
+            "refs/remotes/origin/test\u{1f}\u{1f}\u{1f} \u{1f}c",
+        ].joined(separator: "\n"))
+        let local = BranchTree.local(refs)
+        XCTAssertEqual(local.map(\.name), ["feature", "master"])
+        XCTAssertEqual(local[0].children?.first?.children?.first?.ref?.name, "feature/2026/x")
+        XCTAssertEqual(BranchTree.ancestorIDs(of: refs[1]), ["L:feature", "L:feature/2026"])
+        let remotes = BranchTree.remotes(refs, remotes: ["origin"])
+        XCTAssertEqual(remotes.first?.children?.first?.name, "test")
+    }
+
+    func testVersionAndRelease() throws {
+        XCTAssertTrue(AppVersion("v1.0.10")! > AppVersion("1.0.9")!)
+        XCTAssertTrue(AppVersion("1.1")! > AppVersion("1.0.5")!)
+        XCTAssertEqual(AppVersion("1.0")!, AppVersion("1.0.0")!)
+        XCTAssertNil(AppVersion("1.x"))
+        let json = """
+        {"tag_name":"v1.2.0","name":"Twig 1.2.0","body":"notes","html_url":"https://github.com/o/twig/releases/tag/v1.2.0",
+         "draft":false,"prerelease":false,"assets":[{"name":"checksums.txt","browser_download_url":"https://x/c"},
+         {"name":"Twig-1.2.0.zip","browser_download_url":"https://x/Twig-1.2.0.zip"}]}
+        """
+        let release = try ReleaseInfo.decode(Data(json.utf8))
+        XCTAssertEqual(release.version?.description, "1.2.0")
+        XCTAssertEqual(release.archive?.browserDownloadUrl.absoluteString, "https://x/Twig-1.2.0.zip")
+        XCTAssertTrue(release.isNewer(than: "1.1.9"))
+        XCTAssertFalse(release.isNewer(than: "1.2.0"))
+        let pre = try ReleaseInfo.decode(Data(json.replacingOccurrences(of: "\"prerelease\":false", with: "\"prerelease\":true").utf8))
+        XCTAssertFalse(pre.isNewer(than: "1.0.0"))
+    }
+
+    func testOpenRequest() throws {
+        let url = try XCTUnwrap(URL(string: "twig://open?path=/tmp/a%20b&path=~/repo&window=current"))
+        let request = try XCTUnwrap(OpenRequest(url: url))
+        XCTAssertEqual(request.placement, .currentWindow)
+        XCTAssertEqual(request.paths, ["/tmp/a b", NSHomeDirectory() + "/repo"])
+        XCTAssertEqual(OpenRequest(url: request.url), request)
+        XCTAssertEqual(OpenRequest(url: URL(string: "twig://open?path=/x")!)?.placement, .newWindow)
+        XCTAssertNil(OpenRequest(url: URL(string: "twig://open")!))
+        XCTAssertNil(OpenRequest(url: URL(string: "other://open?path=/x")!))
+    }
+
+    func testRepositoryTitle() {
+        let main = RepositoryInfo(root: URL(fileURLWithPath: "/r/app"), gitDirectory: URL(fileURLWithPath: "/r/app/.git"),
+                                  commonDirectory: URL(fileURLWithPath: "/r/app/.git"))
+        XCTAssertEqual(main.title, "app")
+        let worktree = RepositoryInfo(root: URL(fileURLWithPath: "/r/app-worktrees/EP-1"),
+                                      gitDirectory: URL(fileURLWithPath: "/r/app/.git/worktrees/EP-1"),
+                                      commonDirectory: URL(fileURLWithPath: "/r/app/.git"))
+        XCTAssertEqual(worktree.title, "app: EP-1")
+    }
+
+    func testGitRoundTrip() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("twig-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await Git.run(["init", "-q", "-b", "main"], in: directory)
+        try "hello\n".write(to: directory.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        let info = try await RepositoryInfo.resolve(directory.path)
+        XCTAssertEqual(info.root.resolvingSymlinksInPath().path, directory.resolvingSymlinksInPath().path)
+        var status = StatusParser.parse(try await Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], in: directory).data)
+        XCTAssertEqual(status.unstaged.map(\.kind), [.untracked])
+        try await Git.run(["add", "-A"], in: directory)
+        try await Git.run(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-F", "-"], in: directory, input: "第一次提交\n\n描述")
+        status = StatusParser.parse(try await Git.run(["status", "--porcelain=v1", "-z"], in: directory).data)
+        XCTAssertEqual(status, WorkingStatus())
+        let log = LogParser.parse(try await Git.run(["log", "-z", "--format=" + LogParser.format], in: directory).data, remotes: [])
+        XCTAssertEqual(log.first?.subject, "第一次提交")
+        do {
+            try await Git.run(["checkout", "no-such-branch"], in: directory)
+            XCTFail("should throw")
+        } catch let error as GitError {
+            XCTAssertFalse(error.output.isEmpty)
+        }
+    }
+}

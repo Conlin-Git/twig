@@ -1,0 +1,107 @@
+import Foundation
+
+public enum ChangeKind: String, Sendable {
+    case modified = "M", added = "A", deleted = "D", renamed = "R", copied = "C"
+    case typeChanged = "T", untracked = "?", conflicted = "U"
+
+    init(code: Character) {
+        switch code {
+        case "A": self = .added
+        case "D": self = .deleted
+        case "R": self = .renamed
+        case "C": self = .copied
+        case "T": self = .typeChanged
+        case "U": self = .conflicted
+        case "?": self = .untracked
+        default: self = .modified
+        }
+    }
+}
+
+public struct FileChange: Identifiable, Hashable, Sendable {
+    public let path: String
+    public let oldPath: String?
+    public let kind: ChangeKind
+    public let staged: Bool
+
+    public init(path: String, oldPath: String? = nil, kind: ChangeKind, staged: Bool) {
+        self.path = path
+        self.oldPath = oldPath
+        self.kind = kind
+        self.staged = staged
+    }
+
+    public var id: String { (staged ? "S:" : "U:") + path }
+    public var fileName: String { (path as NSString).lastPathComponent }
+    public var directory: String { (path as NSString).deletingLastPathComponent }
+}
+
+public struct WorkingStatus: Equatable, Sendable {
+    public var staged: [FileChange] = []
+    public var unstaged: [FileChange] = []
+
+    public init(staged: [FileChange] = [], unstaged: [FileChange] = []) {
+        self.staged = staged
+        self.unstaged = unstaged
+    }
+
+    public var changedPathCount: Int { Set(staged.map(\.path) + unstaged.map(\.path)).count }
+    public var all: [FileChange] { unstaged + staged }
+}
+
+public struct BranchRef: Identifiable, Hashable, Sendable {
+    /// 完整引用名，如 refs/heads/feature/x、refs/remotes/origin/feature/x。
+    public let fullName: String
+    /// 本地分支为 feature/x，远程分支为 origin/feature/x。
+    public let name: String
+    public let isRemote: Bool
+    public let remote: String?
+    public let upstream: String?
+    public let ahead: Int
+    public let behind: Int
+    public let upstreamGone: Bool
+    public let isHead: Bool
+    public let sha: String
+
+    public var id: String { fullName }
+
+    /// 去掉远程名后的分支名。
+    public var branchName: String {
+        guard isRemote, let remote, name.hasPrefix(remote + "/") else { return name }
+        return String(name.dropFirst(remote.count + 1))
+    }
+}
+
+public struct RefLabel: Hashable, Sendable {
+    public enum Kind: Sendable { case head, local, remote, tag }
+    public let name: String
+    public let kind: Kind
+
+    public init(name: String, kind: Kind) {
+        self.name = name
+        self.kind = kind
+    }
+}
+
+public struct Commit: Identifiable, Hashable, Sendable {
+    public let sha: String
+    public let parents: [String]
+    public let author: String
+    public let email: String
+    public let date: Date
+    public let refs: [RefLabel]
+    public let subject: String
+
+    public init(sha: String, parents: [String], author: String, email: String, date: Date, refs: [RefLabel], subject: String) {
+        self.sha = sha
+        self.parents = parents
+        self.author = author
+        self.email = email
+        self.date = date
+        self.refs = refs
+        self.subject = subject
+    }
+
+    public var id: String { sha }
+    public var shortSHA: String { String(sha.prefix(7)) }
+}
