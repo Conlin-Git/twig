@@ -63,6 +63,8 @@ struct CommitListView: View {
                                   maxColumns: graphColumns,
                                   selected: commit.sha == repo.selectedCommitSHA,
                                   collapsed: repo.isCollapsed(commit),
+                                  onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
+                                  isHead: commit.sha == repo.headSHA,
                                   onToggleCollapse: { repo.toggleCollapse(commit) })
                             .id(commit.sha)
                             .onTapGesture {
@@ -106,6 +108,9 @@ private struct CommitRow: View {
     let maxColumns: Int
     let selected: Bool
     let collapsed: Bool
+    /// 与 Fork 一致：当前分支的提交标题正常显示，其他分支的提交标题灰显；HEAD 所在行加粗。
+    let onCurrentBranch: Bool
+    let isHead: Bool
     let onToggleCollapse: () -> Void
 
     private var isMerge: Bool { commit.parents.count > 1 }
@@ -129,7 +134,7 @@ private struct CommitRow: View {
                 }
                 Text(commit.subject)
                     .lineLimit(1)
-                    .foregroundStyle(isMerge ? .secondary : .primary)
+                    .foregroundStyle(onCurrentBranch ? .primary : .secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .clipped()
@@ -139,15 +144,13 @@ private struct CommitRow: View {
             }
             .frame(width: 150, alignment: .leading)
             Text(commit.shortSHA)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12, weight: isHead ? .bold : .regular, design: .monospaced))
                 .frame(width: 72, alignment: .leading)
             Text(Formatters.relativeDate.string(from: commit.date))
                 .lineLimit(1)
-                .foregroundStyle(.secondary)
                 .frame(width: 170, alignment: .leading)
         }
-        .font(.system(size: 13))
+        .font(.system(size: 13, weight: isHead ? .bold : .regular))
         .frame(height: rowHeight)
         .padding(.trailing, 8)
         .background(selected ? Color.accentColor.opacity(0.3) : Color.clear)
