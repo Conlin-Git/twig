@@ -86,7 +86,7 @@ public enum RefParser {
 
 /// `git log -z --format=LogParser.format`
 public enum LogParser {
-    public static let format = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s"
+    public static let format = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b"
 
     public static func parse(_ data: Data, remotes: Set<String>) -> [Commit] {
         nulFields(data).compactMap { record -> Commit? in
@@ -98,7 +98,8 @@ public enum LogParser {
                           email: fields[3],
                           date: Date(timeIntervalSince1970: TimeInterval(fields[4]) ?? 0),
                           refs: refLabels(fields[5], remotes: remotes),
-                          subject: fields[6...].joined(separator: "\u{1f}"))
+                          subject: fields[6],
+                          hasBody: fields.count > 7 && !fields[7...].joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 

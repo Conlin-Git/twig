@@ -11,6 +11,7 @@ enum Palette {
 
     static func lane(_ index: Int) -> Color { lanes[index % lanes.count] }
 
+    static let tag = Color(red: 0.42, green: 0.45, blue: 0.86)
     static let added = Color(red: 0.20, green: 0.62, blue: 0.30)
     static let removed = Color(red: 0.80, green: 0.25, blue: 0.25)
 }
@@ -48,39 +49,126 @@ struct StatusBadge: View {
     }
 }
 
+/// Fork 风格的作者头像：按邮箱生成的 5×5 对称像素图（identicon）。
 struct Avatar: View {
     let name: String
+    var email = ""
     var size: CGFloat = 16
 
     var body: some View {
-        let hash = name.unicodeScalars.reduce(UInt32(5381)) { ($0 &* 33) &+ $1.value }
-        Text(String(name.first.map { String($0) }?.uppercased() ?? "?"))
-            .font(.system(size: size * 0.6, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: 3).fill(Palette.lane(Int(hash % 8)).opacity(0.85)))
+        let hash = Self.hash(email.isEmpty ? name : email.lowercased())
+        let hue = Double(hash % 360) / 360
+        let foreground = Color(hue: hue, saturation: 0.45, brightness: 0.78)
+        Canvas { context, canvasSize in
+            context.fill(Path(CGRect(origin: .zero, size: canvasSize)), with: .color(Color(white: 0.94)))
+            let cell = canvasSize.width / 5
+            for row in 0..<5 {
+                for column in 0..<3 where (hash >> UInt64(8 + row * 3 + column)) & 1 == 1 {
+                    for x in Set([column, 4 - column]) {
+                        context.fill(Path(CGRect(x: CGFloat(x) * cell, y: CGFloat(row) * cell, width: cell, height: cell)),
+                                     with: .color(foreground))
+                    }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size / 8))
+    }
+
+    /// FNV-1a 加 splitmix64 收尾，让每一位都充分混合（否则相近的名字会得到相同图案）。
+    private static func hash(_ seed: String) -> UInt64 {
+        var hash = seed.unicodeScalars.reduce(UInt64(1469598103934665603)) { ($0 ^ UInt64($1.value)) &* 1099511628211 }
+        hash = (hash ^ (hash >> 30)) &* 0xbf58476d1ce4e5b9
+        hash = (hash ^ (hash >> 27)) &* 0x94d049bb133111eb
+        return hash ^ (hash >> 31)
     }
 }
 
+/// Fork 的分支图标（git-branch 字形）。
+struct BranchGlyph: View {
+    var size: CGFloat = 13
+    var lineWidth: CGFloat = 1.1
+
+    var body: some View {
+        BranchGlyphShape()
+            .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+            .frame(width: size, height: size)
+    }
+}
+
+struct BranchGlyphShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let w = rect.width, h = rect.height
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * w, y: rect.minY + y * h) }
+        let r = w * 0.13
+        for center in [point(0.3, 0.16), point(0.3, 0.84), point(0.74, 0.22)] {
+            path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        }
+        path.move(to: point(0.3, 0.16 + 0.13 * w / h))
+        path.addLine(to: point(0.3, 0.84 - 0.13 * w / h))
+        path.move(to: point(0.74, 0.22 + 0.13 * w / h))
+        path.addCurve(to: point(0.3, 0.68), control1: point(0.74, 0.52), control2: point(0.3, 0.46))
+        return path
+    }
+}
+
+/// Fork 的远程图标：云朵里一个分支图标。
+struct RemoteGlyph: View {
+    var size: CGFloat = 15
+
+    var body: some View {
+        ZStack {
+            Image(systemName: "cloud").font(.system(size: size, weight: .light))
+            BranchGlyph(size: size * 0.42, lineWidth: 0.9).offset(y: size * 0.1)
+        }
+        .frame(width: size + 2, height: size)
+    }
+}
+
+/// 提交列表中的引用标签。与 Fork 一致：远程分支与标签带一个图标小框；
+/// 本地分支若有同名远程分支指向同一提交，在左侧单独显示一个云朵小框。
 struct RefBadge: View {
     let label: RefLabel
     let color: Color
+    var hasRemote = false
 
     var body: some View {
+        let tint = label.kind == .tag ? Palette.tag : color
         HStack(spacing: 3) {
-            switch label.kind {
-            case .head: Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
-            case .remote: Image(systemName: "cloud").font(.system(size: 9))
-            case .tag: Image(systemName: "tag").font(.system(size: 9))
-            case .local: EmptyView()
+            if hasRemote {
+                iconBox(tint).padding(1).overlay(RoundedRectangle(cornerRadius: 4).stroke(tint, lineWidth: 1))
             }
-            Text(label.name).lineLimit(1)
+            HStack(spacing: 4) {
+                switch label.kind {
+                case .remote: iconBox(tint)
+                case .tag: iconBox(tint)
+                case .head: Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy))
+                case .local: EmptyView()
+                }
+                Text(label.name).lineLimit(1).truncationMode(.middle)
+            }
+            .font(.system(size: 12, weight: label.kind == .head ? .bold : .regular))
+            .padding(.leading, label.kind == .remote || label.kind == .tag ? 1 : 5)
+            .padding(.trailing, 5)
+            .frame(height: 18)
+            .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.28)))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(tint, lineWidth: 1))
         }
-        .font(.system(size: 11, weight: label.kind == .head ? .semibold : .regular))
-        .padding(.horizontal, 5)
-        .padding(.vertical, 1)
-        .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(label.kind == .head ? 0.35 : 0.18)))
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(color.opacity(0.9), lineWidth: 1))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func iconBox(_ tint: Color) -> some View {
+        Group {
+            if label.kind == .tag {
+                Image(systemName: "tag").font(.system(size: 10)).rotationEffect(.degrees(90))
+            } else {
+                RemoteGlyph(size: 11)
+            }
+        }
+        .frame(width: 18, height: 14)
+        .background(RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.25)))
+        .overlay(RoundedRectangle(cornerRadius: 3).stroke(tint.opacity(0.9), lineWidth: 0.8))
     }
 }
 
@@ -113,12 +201,32 @@ struct PathText: View {
     }
 }
 
+/// Fork 的日期格式：今天 / 昨天用相对说法，其他为 “Nov 17, 2026 at 20:49”；界面文案固定英文。
 enum Formatters {
-    static let relativeDate: DateFormatter = {
+    private static let english = Locale(identifier: "en_US_POSIX")
+
+    private static func formatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        formatter.doesRelativeDateFormatting = true
+        formatter.locale = english
+        formatter.dateFormat = format
         return formatter
-    }()
+    }
+
+    private static let time = formatter("HH:mm")
+    private static let day = formatter("MMM d, yyyy 'at' HH:mm")
+    private static let long = formatter("MMMM d, yyyy 'at' HH:mm:ss 'GMT'xxxxx")
+
+    static func commitDate(_ date: Date, now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        if calendar.isDate(date, inSameDayAs: now) { return "Today at " + time.string(from: date) }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday at " + time.string(from: date)
+        }
+        return day.string(from: date)
+    }
+
+    /// 提交详情：November 17, 2026 at 20:49:30 GMT+8
+    static func longDate(_ date: Date) -> String {
+        long.string(from: date).replacingOccurrences(of: #"GMT([+-])0?(\d+):00"#, with: "GMT$1$2", options: .regularExpression)
+    }
 }

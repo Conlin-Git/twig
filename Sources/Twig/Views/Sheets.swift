@@ -1,8 +1,10 @@
 import SwiftUI
 import TwigCore
 
+/// Fork 风格的操作弹窗：左侧应用图标，右侧粗体标题 + 一句说明，表单标签右对齐带冒号。
 private struct SheetFrame<Content: View>: View {
     let title: String
+    let subtitle: String
     let actionTitle: String
     let actionDisabled: Bool
     let action: () -> Void
@@ -10,22 +12,89 @@ private struct SheetFrame<Content: View>: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(.headline)
-            content
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(actionTitle) {
-                    dismiss()
-                    action()
+        HStack(alignment: .top, spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 60, height: 60)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 13, weight: .bold))
+                    Text(subtitle).font(.system(size: 12))
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(actionDisabled)
+                content
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button(actionTitle) {
+                        dismiss()
+                        action()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(actionDisabled)
+                }
             }
         }
-        .padding(20)
-        .frame(width: 460)
+        .font(.system(size: 13))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 18)
+        .frame(width: 480)
+    }
+}
+
+/// 表单的一行：右对齐的 “标签:” + 控件。
+private struct FieldRow<Control: View>: View {
+    let label: String
+    @ViewBuilder var control: Control
+
+    var body: some View {
+        GridRow(alignment: .center) {
+            Text(label + ":").gridColumnAlignment(.trailing)
+            control
+        }
+    }
+}
+
+/// 弹出菜单里用的分支图标（与侧边栏的 BranchGlyph 同形）。
+enum MenuIcons {
+    static let branch: NSImage = {
+        let image = NSImage(size: NSSize(width: 13, height: 13), flipped: true) { rect in
+            let path = Path { path in path.addPath(BranchGlyphShape().path(in: rect.insetBy(dx: 0.5, dy: 0.5))) }
+            let bezier = NSBezierPath(cgPath: path.cgPath)
+            bezier.lineWidth = 1.1
+            bezier.lineCapStyle = .round
+            NSColor.black.setStroke()
+            bezier.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+
+    /// 远程图标：云朵里一个分支图标（Fork 的 Remote 弹出菜单样式）。
+    static let remote: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 14), flipped: true) { rect in
+            let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .light)
+            NSImage(systemSymbolName: "cloud", accessibilityDescription: nil)?
+                .withSymbolConfiguration(config)?
+                .draw(in: rect)
+            let glyph = Path { path in
+                path.addPath(BranchGlyphShape().path(in: CGRect(x: rect.midX - 3, y: rect.midY - 2.5, width: 6, height: 6.5)))
+            }
+            let bezier = NSBezierPath(cgPath: glyph.cgPath)
+            bezier.lineWidth = 0.9
+            NSColor.black.setStroke()
+            bezier.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+}
+
+private func branchLabel(_ name: String) -> some View {
+    HStack(spacing: 5) {
+        BranchGlyph(size: 12).foregroundStyle(.secondary)
+        Text(name).lineLimit(1).truncationMode(.tail)
     }
 }
 
@@ -37,7 +106,7 @@ struct PushSheet: View {
 
     var body: some View {
         let branch = repo.currentBranch
-        SheetFrame(title: "Push", actionTitle: "Push",
+        SheetFrame(title: "Push", subtitle: "Push your local changes to remote repository", actionTitle: "Push",
                    actionDisabled: branch == nil || remote.isEmpty || remoteBranch.trimmingCharacters(in: .whitespaces).isEmpty) {
             guard let branch else { return }
             Task {
@@ -46,15 +115,24 @@ struct PushSheet: View {
             }
         } content: {
             if let branch {
-                Form {
-                    LabeledContent("Branch") {
-                        Label(branch.name, systemImage: "arrow.triangle.branch").lineLimit(1).truncationMode(.middle)
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+                    FieldRow(label: "Branch") { branchLabel(branch.name) }
+                    FieldRow(label: "To") {
+                        HStack(spacing: 4) {
+                            Picker("", selection: $remote) {
+                                ForEach(repo.remotes, id: \.self) { remote in Label { Text(remote) } icon: { Image(nsImage: MenuIcons.remote) }.tag(remote) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                            Text("/").foregroundStyle(.secondary)
+                            TextField("", text: $remoteBranch, prompt: Text("Remote branch"))
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
-                    Picker("To", selection: $remote) {
-                        ForEach(repo.remotes, id: \.self) { Text($0).tag($0) }
+                    GridRow {
+                        Color.clear.frame(width: 1, height: 1)
+                        Toggle("Create tracking reference", isOn: $setUpstream)
                     }
-                    TextField("Remote branch", text: $remoteBranch)
-                    Toggle("Create tracking reference", isOn: $setUpstream)
                 }
                 if repo.remotes.isEmpty {
                     Text("This repository has no remotes.").foregroundStyle(.red)
@@ -84,44 +162,70 @@ struct PushSheet: View {
     }
 }
 
+/// 与 Fork 一致：先选 Remote，再选该远程下的 Branch，Into 显示当前分支；默认是当前分支的上游。
 struct PullSheet: View {
     @ObservedObject var repo: RepositoryModel
-    @State private var source = ""
+    @State private var remote = ""
+    @State private var branch = ""
     @State private var rebase = false
 
-    private var remoteBranches: [BranchRef] { repo.branches.filter(\.isRemote) }
+    private var remoteBranches: [BranchRef] { repo.branches.filter { $0.isRemote && $0.remote == remote } }
 
     var body: some View {
-        SheetFrame(title: "Pull", actionTitle: "Pull", actionDisabled: source.isEmpty || repo.headBranch == nil) {
-            let ref = remoteBranches.first { $0.name == source }
-            let useUpstream = repo.currentBranch?.upstream == source
+        SheetFrame(title: "Pull", subtitle: "Pull remote changes and merges them into your local branch", actionTitle: "Pull",
+                   actionDisabled: remote.isEmpty || branch.isEmpty || repo.headBranch == nil) {
+            let useUpstream = repo.currentBranch?.upstream == remote + "/" + branch
             Task {
-                await repo.pull(remote: useUpstream ? nil : ref?.remote, branch: useUpstream ? nil : ref?.branchName, rebase: rebase)
+                await repo.pull(remote: useUpstream ? nil : remote, branch: useUpstream ? nil : branch, rebase: rebase)
             }
         } content: {
-            Form {
-                LabeledContent("Into") {
-                    Label(repo.headBranch ?? "Detached HEAD", systemImage: "arrow.triangle.branch").lineLimit(1)
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+                FieldRow(label: "Remote") {
+                    Picker("", selection: $remote) {
+                        ForEach(repo.remotes, id: \.self) { remote in Label { Text(remote) } icon: { Image(nsImage: MenuIcons.remote) }.tag(remote) }
+                    }
+                    .labelsHidden()
                 }
-                Picker("Remote branch", selection: $source) {
-                    ForEach(remoteBranches) { Text($0.name).tag($0.name) }
+                FieldRow(label: "Branch") {
+                    Picker("", selection: $branch) {
+                        ForEach(remoteBranches) { ref in
+                            Label { Text(ref.branchName) } icon: { Image(nsImage: MenuIcons.branch) }.tag(ref.branchName)
+                        }
+                    }
+                    .labelsHidden()
                 }
-                Toggle("Rebase instead of merge", isOn: $rebase)
+                FieldRow(label: "Into") { branchLabel(repo.headBranch ?? "Detached HEAD") }
+                GridRow {
+                    Color.clear.frame(width: 1, height: 1)
+                    Toggle("Rebase instead of merge", isOn: $rebase)
+                }
             }
         }
-        .onAppear {
-            let current = repo.currentBranch
-            if let upstream = current?.upstream, remoteBranches.contains(where: { $0.name == upstream }) {
-                source = upstream
-            } else if let name = current?.name, let match = remoteBranches.first(where: { $0.branchName == name }) {
-                source = match.name
-            } else {
-                source = remoteBranches.first?.name ?? ""
-            }
+        .onAppear(perform: setDefaults)
+        .onChange(of: remote) { _, _ in
+            if !remoteBranches.contains(where: { $0.branchName == branch }) { branch = defaultBranch() }
         }
+    }
+
+    private func setDefaults() {
+        let current = repo.currentBranch
+        if let upstream = current?.upstream, let ref = repo.branches.first(where: { $0.isRemote && $0.name == upstream }),
+           let refRemote = ref.remote {
+            remote = refRemote
+            branch = ref.branchName
+        } else {
+            remote = repo.remotes.contains("origin") ? "origin" : (repo.remotes.first ?? "")
+            branch = defaultBranch()
+        }
+    }
+
+    private func defaultBranch() -> String {
+        if let name = repo.currentBranch?.name, remoteBranches.contains(where: { $0.branchName == name }) { return name }
+        return remoteBranches.first?.branchName ?? ""
     }
 }
 
+/// 双击远程分支：与 Fork 的 Track Remote Branch 弹窗一致。
 struct CheckoutRemoteSheet: View {
     @ObservedObject var repo: RepositoryModel
     let ref: BranchRef
@@ -130,18 +234,28 @@ struct CheckoutRemoteSheet: View {
     private var conflict: Bool { repo.localBranches.contains { $0.name == name.trimmingCharacters(in: .whitespaces) } }
 
     var body: some View {
-        SheetFrame(title: "Checkout Remote Branch", actionTitle: "Checkout",
+        SheetFrame(title: "Track Remote Branch", subtitle: "Creates new local branch which tracks remote branch",
+                   actionTitle: "Track",
                    actionDisabled: name.trimmingCharacters(in: .whitespaces).isEmpty || conflict) {
             let localName = name.trimmingCharacters(in: .whitespaces)
             Task { await repo.checkoutRemote(ref, as: localName) }
         } content: {
-            Form {
-                LabeledContent("Remote branch") { Label(ref.name, systemImage: "cloud").lineLimit(1) }
-                TextField("Local branch name", text: $name)
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+                FieldRow(label: "Remote branch") { branchLabel(ref.name) }
+                FieldRow(label: "Local branch") {
+                    HStack(spacing: 5) {
+                        BranchGlyph(size: 12).foregroundStyle(.secondary)
+                        TextField("", text: $name).textFieldStyle(.plain)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: .textBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.25)))
+                }
             }
-            Text(conflict ? "A local branch with this name already exists." : "A new local branch tracking \(ref.name) will be created.")
-                .font(.callout)
-                .foregroundStyle(conflict ? .red : .secondary)
+            if conflict {
+                Text("A local branch with this name already exists.").font(.callout).foregroundStyle(.red)
+            }
         }
         .onAppear { name = ref.branchName }
     }

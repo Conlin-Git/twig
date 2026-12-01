@@ -12,6 +12,13 @@ public struct GraphRow: Sendable, Hashable {
     public let parents: [String]
 
     public var isMerge: Bool { parents.count > 1 }
+
+    /// 本行实际占用的泳道数：Fork 的提交标题紧跟在本行最右侧的泳道之后。
+    public var usedColumns: Int {
+        let lastBefore = before.lastIndex { $0 != nil } ?? -1
+        let lastAfter = after.lastIndex { $0 != nil } ?? -1
+        return max(lastBefore, lastAfter, column) + 1
+    }
 }
 
 public enum CommitGraph {
@@ -102,7 +109,8 @@ public enum MergeCollapse {
         return commits.filter { !hidden.contains($0.sha) }.map { commit in
             guard commit.parents.contains(where: hidden.contains) else { return commit }
             return Commit(sha: commit.sha, parents: commit.parents.filter { !hidden.contains($0) }, author: commit.author,
-                          email: commit.email, date: commit.date, refs: commit.refs, subject: commit.subject)
+                          email: commit.email, date: commit.date, refs: commit.refs, subject: commit.subject,
+                          hasBody: commit.hasBody)
         }
     }
 }

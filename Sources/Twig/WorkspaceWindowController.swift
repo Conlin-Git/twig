@@ -231,14 +231,14 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch identifier {
-        case .fetch: return button(identifier, "Fetch", "arrow.triangle.2.circlepath", #selector(fetch(_:)), "Fetch all remotes (⇧⌘F)")
-        case .pull: return button(identifier, "Pull", "arrow.down", #selector(pull(_:)), "Pull (⇧⌘L)")
-        case .push: return button(identifier, "Push", "arrow.up", #selector(push(_:)), "Push (⇧⌘P)")
+        case .fetch: return button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch all remotes (⇧⌘F)")
+        case .pull: return button(identifier, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)")
+        case .push: return button(identifier, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)")
         case .activity:
             let item = NSToolbarItem(itemIdentifier: identifier)
             let host = NSHostingView(rootView: ActivityView(workspace: workspace))
             host.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 440),
+            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 300),
                                          host.heightAnchor.constraint(equalToConstant: 30)])
             item.view = host
             item.label = ""
@@ -249,17 +249,55 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         }
     }
 
-    private func button(_ identifier: NSToolbarItem.Identifier, _ label: String, _ symbol: String,
+    private func button(_ identifier: NSToolbarItem.Identifier, _ label: String, _ image: NSImage,
                         _ action: Selector, _ tip: String) -> NSToolbarItem {
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.label = label
         item.paletteLabel = label
         item.toolTip = tip
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        item.image = image
         item.target = self
         item.action = action
         item.isBordered = true
         return item
+    }
+}
+
+/// Fork 工具栏的 Fetch / Pull / Push 图标：弯曲的箭头，Pull 实心朝下，Push 实心朝上，Fetch 为空心的 Pull。
+enum ToolbarIcons {
+    static let pull = make(filled: true, flipped: false)
+    static let push = make(filled: true, flipped: true)
+    static let fetch = make(filled: false, flipped: false)
+
+    private static func make(filled: Bool, flipped: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let shaft = CGMutablePath()
+            shaft.move(to: CGPoint(x: 15.5, y: 2))
+            shaft.addQuadCurve(to: CGPoint(x: 8.5, y: 10), control: CGPoint(x: 9, y: 3.2))
+            let head = CGMutablePath()
+            head.addLines(between: [CGPoint(x: 3.2, y: 9.6), CGPoint(x: 13.6, y: 9.6), CGPoint(x: 8.2, y: 16.2)])
+            head.closeSubpath()
+            var shape = shaft.copy(strokingWithWidth: 3.4, lineCap: .butt, lineJoin: .round, miterLimit: 4).union(head)
+            if flipped {
+                var transform = CGAffineTransform(translationX: rect.width, y: rect.height).rotated(by: .pi)
+                shape = shape.copy(using: &transform) ?? shape
+            }
+            context.setFillColor(NSColor.black.cgColor)
+            context.setStrokeColor(NSColor.black.cgColor)
+            context.addPath(shape)
+            if filled {
+                context.fillPath()
+            } else {
+                context.setLineWidth(1.1)
+                context.setLineJoin(.round)
+                context.strokePath()
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
 

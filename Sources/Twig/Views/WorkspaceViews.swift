@@ -8,8 +8,11 @@ struct WorkspaceContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TabBarView(workspace: workspace, onAdd: onAddRepository)
-            Divider()
+            // 与 Fork 一致：窗口里只有一个仓库时不显示标签栏。
+            if workspace.repositories.count > 1 {
+                TabBarView(workspace: workspace, onAdd: onAddRepository)
+                Divider()
+            }
             if let repo = workspace.selected {
                 RepositoryContentView(repo: repo).id(repo.id)
             } else {
@@ -47,8 +50,9 @@ struct TabBarView: View {
     let onAdd: () -> Void
 
     var body: some View {
+        // Fork 的标签：每个标签是独立的胶囊，选中的更亮并带细边框；右侧是圆形 + 按钮。
         HStack(spacing: 6) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ForEach(workspace.repositories) { repo in
                     RepositoryTab(repo: repo, selected: repo.id == workspace.selectedID,
                                   closable: true,
@@ -57,19 +61,17 @@ struct TabBarView: View {
                                   onCloseOthers: { workspace.closeOthers(repo.id) })
                 }
             }
-            .padding(3)
-            .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
             Button(action: onAdd) {
                 Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 30, height: 30)
-                    .background(Circle().fill(Color.primary.opacity(0.07)))
+                    .font(.system(size: 13, weight: .regular))
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.primary.opacity(0.08)))
             }
             .buttonStyle(.plain)
             .help("Open repository in a new tab (⌘T)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
     }
 
     private func close(_ id: UUID) {
@@ -90,7 +92,7 @@ private struct RepositoryTab: View {
     var body: some View {
         ZStack {
             Text(repo.info.title)
-                .font(.system(size: 12, weight: selected ? .medium : .regular))
+                .font(.system(size: 12))
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -98,9 +100,10 @@ private struct RepositoryTab: View {
             HStack {
                 if hovering && closable {
                     Button(action: onClose) {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
                             .frame(width: 16, height: 16)
-                            .background(Circle().fill(Color.primary.opacity(0.1)))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("Close Tab")
@@ -109,15 +112,15 @@ private struct RepositoryTab: View {
                 if repo.isBusy {
                     ProgressView().controlSize(.mini)
                 } else if repo.status.changedPathCount > 0 {
-                    Circle().fill(Color.secondary).frame(width: 7, height: 7).help("Has local changes")
+                    Circle().fill(Color.primary.opacity(0.75)).frame(width: 9, height: 9).help("Has local changes")
                 }
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 28)
-        .background(RoundedRectangle(cornerRadius: 7).fill(selected ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-            .shadow(color: .black.opacity(selected ? 0.2 : 0), radius: 1, y: 0.5))
+        .frame(height: 26)
+        .background(Capsule().fill(Color.primary.opacity(selected ? 0.13 : 0.05)))
+        .overlay(Capsule().stroke(Color.primary.opacity(selected ? 0.18 : 0), lineWidth: 1))
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .onHover { hovering = $0 }
@@ -143,8 +146,8 @@ struct ActivityView: View {
                 Text("Twig").foregroundStyle(.secondary)
             }
         }
-        .frame(width: 440, height: 44)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+        .frame(width: 300, height: 40)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
         // 图标+文字模式下工具栏为标签预留了底部空间，自定义视图被放在上方；
         // 把活动框下移到整条工具栏的垂直中间（与 Fork 一致）。
         .offset(y: 9)
@@ -153,6 +156,7 @@ struct ActivityView: View {
 
 private struct ActivityContent: View {
     @ObservedObject var repo: RepositoryModel
+    @State private var picking = false
 
     var body: some View {
         VStack(spacing: 1) {
@@ -163,32 +167,37 @@ private struct ActivityContent: View {
                 }
             } else {
                 Text(repo.info.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .bold))
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                Menu {
-                    ForEach(repo.localBranches) { ref in
-                        Button {
-                            Task { await repo.checkout(ref) }
-                        } label: {
-                            if ref.isHead { Label(ref.name, systemImage: "checkmark") } else { Text(ref.name) }
+                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    // 与 Fork 一致：分支名后是下拉箭头，点击弹出可搜索的 Checkout Branch 面板；已过滤时显示蓝色漏斗。
+                    Button { picking = true } label: {
+                        HStack(spacing: 3) {
+                            BranchGlyph(size: 11, lineWidth: 1)
+                            Text(branchTitle).lineLimit(1).truncationMode(.tail)
+                            if let ref = repo.currentBranch {
+                                if ref.ahead > 0 { Text("\(ref.ahead)↑") }
+                                if ref.behind > 0 { Text("\(ref.behind)↓") }
+                            }
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
                         }
+                        .contentShape(Rectangle())
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                        Text(branchTitle).lineLimit(1).truncationMode(.middle)
-                        if let ref = repo.currentBranch {
-                            if ref.ahead > 0 { Text("\(ref.ahead)↑") }
-                            if ref.behind > 0 { Text("\(ref.behind)↓") }
-                        }
+                    .buttonStyle(.plain)
+                    .help("Checkout Branch")
+                    .popover(isPresented: $picking, arrowEdge: .bottom) {
+                        BranchPicker(repo: repo) { picking = false }
                     }
-                    .font(.system(size: 11))
+                    if !repo.filteredRefs.isEmpty {
+                        FunnelShape()
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+                            .frame(width: 9, height: 10)
+                            .help("Commits are filtered")
+                    }
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .help("Switch branch")
             }
         }
         .padding(.horizontal, 10)
@@ -198,5 +207,86 @@ private struct ActivityContent: View {
         if let branch = repo.headBranch { return branch }
         if let sha = repo.headSHA { return "Detached HEAD at " + sha.prefix(7) }
         return "No commits yet"
+    }
+}
+
+/// Fork 的 Checkout Branch 面板：顶部搜索框，下方列出本地和远程分支，回车检出第一个匹配项。
+private struct BranchPicker: View {
+    @ObservedObject var repo: RepositoryModel
+    let dismiss: () -> Void
+    @State private var query = ""
+    @FocusState private var focused: Bool
+
+    private var matches: [BranchRef] {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        let all = repo.localBranches + repo.branches.filter(\.isRemote)
+        return trimmed.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Text("Checkout Branch")
+                    .padding(.horizontal, 4)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.15)))
+                TextField("", text: $query, prompt: Text("branch to checkout"))
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .onSubmit { if let first = matches.first { checkout(first) } }
+            }
+            .font(.system(size: 15))
+            .padding(10)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    Text("Branches")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                    ForEach(matches) { ref in
+                        BranchPickerRow(ref: ref) { checkout(ref) }
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+            .frame(maxHeight: 260)
+        }
+        .frame(width: 400)
+        .onAppear { focused = true }
+    }
+
+    private func checkout(_ ref: BranchRef) {
+        dismiss()
+        guard !ref.isHead else { return }
+        Task { await repo.checkout(ref) }
+    }
+}
+
+private struct BranchPickerRow: View {
+    let ref: BranchRef
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if ref.isHead {
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).frame(width: 14)
+                } else {
+                    BranchGlyph(size: 12).foregroundStyle(.secondary).frame(width: 14)
+                }
+                Text(ref.name).lineLimit(1).truncationMode(.middle)
+                Spacer()
+            }
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .frame(height: 22)
+            .background(hovering ? Color.accentColor.opacity(0.25) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }

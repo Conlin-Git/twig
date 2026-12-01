@@ -46,6 +46,24 @@ final class TwigCoreTests: XCTestCase {
         ])
     }
 
+    func testCommitBodyAndSubjectPrefix() {
+        let withBody = ["a1", "", "A", "a@x", "1700000000", "", "fix(EP-1): crash", "Details\n"].joined(separator: "\u{1f}")
+        let without = ["b1", "", "A", "a@x", "1700000000", "", "【Feature】x: y", "\n"].joined(separator: "\u{1f}")
+        let commits = LogParser.parse(Data((withBody + "\0" + without + "\0").utf8), remotes: [])
+        XCTAssertEqual(commits.map(\.hasBody), [true, false])
+        XCTAssertEqual(commits[0].subject, "fix(EP-1): crash")
+        XCTAssertEqual(commits[0].subjectPrefixLength, "fix(EP-1): ".count)
+        XCTAssertEqual(commits[1].subjectPrefixLength, 0)
+    }
+
+    func testGraphUsedColumns() {
+        let commits = [("m", ["a", "b"]), ("b", ["a"]), ("a", [])].map { sha, parents in
+            Commit(sha: sha, parents: parents, author: "", email: "", date: Date(), refs: [], subject: sha)
+        }
+        let rows = CommitGraph.layout(commits).rows
+        XCTAssertEqual(rows.map(\.usedColumns), [2, 2, 2])
+    }
+
     func testNameStatusParser() {
         let raw = "\nM\0a.txt\0R087\0old.txt\0new.txt\0A\0b/c.txt\0"
         let files = NameStatusParser.parse(Data(raw.utf8))

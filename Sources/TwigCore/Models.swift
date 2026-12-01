@@ -91,8 +91,11 @@ public struct Commit: Identifiable, Hashable, Sendable {
     public let date: Date
     public let refs: [RefLabel]
     public let subject: String
+    /// 提交说明除标题外还有正文（Fork 在标题后显示 ↩）。
+    public let hasBody: Bool
 
-    public init(sha: String, parents: [String], author: String, email: String, date: Date, refs: [RefLabel], subject: String) {
+    public init(sha: String, parents: [String], author: String, email: String, date: Date, refs: [RefLabel], subject: String,
+                hasBody: Bool = false) {
         self.sha = sha
         self.parents = parents
         self.author = author
@@ -100,8 +103,15 @@ public struct Commit: Identifiable, Hashable, Sendable {
         self.date = date
         self.refs = refs
         self.subject = subject
+        self.hasBody = hasBody
     }
 
     public var id: String { sha }
     public var shortSHA: String { String(sha.prefix(7)) }
+
+    /// Conventional Commits 前缀（如 `fix(scope): `），Fork 把这段加粗显示。
+    public var subjectPrefixLength: Int {
+        guard let match = subject.firstMatch(of: #/^[A-Za-z]+(\([^)]*\))?!?: /#) else { return 0 }
+        return subject.distance(from: subject.startIndex, to: match.range.upperBound)
+    }
 }

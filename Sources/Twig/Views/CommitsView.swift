@@ -27,8 +27,8 @@ private struct FilterBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("Filtered by: " + repo.filterLabels.map { "'\($0)'" }.joined(separator: ", "))
-                .foregroundStyle(.secondary)
+            (Text("Filtered by: ").foregroundColor(.secondary)
+                + Text(repo.filterLabels.map { "'\($0)'" }.joined(separator: ", ")))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(repo.filterLabels.joined(separator: "\n"))
@@ -43,8 +43,9 @@ private struct FilterBar: View {
     }
 }
 
-private let rowHeight: CGFloat = 24
-private let laneWidth: CGFloat = 12
+// 与 Fork 实测一致：行高 22pt，泳道间距 11pt。
+private let rowHeight: CGFloat = 22
+private let laneWidth: CGFloat = 11
 
 struct CommitListView: View {
     @ObservedObject var repo: RepositoryModel
@@ -53,6 +54,7 @@ struct CommitListView: View {
     var body: some View {
         let graphColumns = min(repo.graphWidth, 24)
         let graphWidth = CGFloat(graphColumns) * laneWidth + 12
+        let remotes = Set(repo.remotes)
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
@@ -65,6 +67,8 @@ struct CommitListView: View {
                                   collapsed: repo.isCollapsed(commit),
                                   onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
                                   isHead: commit.sha == repo.headSHA,
+                                  emphasized: focused,
+                                  remotes: remotes,
                                   onToggleCollapse: { repo.toggleCollapse(commit) })
                             .id(commit.sha)
                             .onTapGesture {
@@ -111,50 +115,93 @@ private struct CommitRow: View {
     /// 与 Fork 一致：当前分支的提交标题正常显示，其他分支的提交标题灰显；HEAD 所在行加粗。
     let onCurrentBranch: Bool
     let isHead: Bool
+    /// 列表有焦点时选中行用强调色，否则为灰色（与 Fork 一致）。
+    let emphasized: Bool
+    let remotes: Set<String>
     let onToggleCollapse: () -> Void
 
     private var isMerge: Bool { commit.parents.count > 1 }
 
+    /// 与 Fork 一致：标题紧跟在本行最右侧的泳道之后，而不是统一留出整张图的宽度。
+    private var textOffset: CGFloat {
+        let used = min(row?.usedColumns ?? 1, maxColumns)
+        return GraphCell.x(used - 1, maxColumns) + laneWidth / 2 + 8
+    }
+
     var body: some View {
+        let white = selected && emphasized
         HStack(spacing: 0) {
-            GraphCell(row: row, maxColumns: maxColumns, isMerge: isMerge, collapsed: collapsed)
-                .frame(width: graphWidth, height: rowHeight)
-                .overlay(alignment: .topLeading) {
-                    // 合并节点可点击：折叠 / 展开该合并带入的分支（与 Fork 一致）。
-                    if isMerge, let row {
-                        Button(action: onToggleCollapse) { Color.clear.frame(width: 18, height: 18).contentShape(Circle()) }
-                            .buttonStyle(.plain)
-                            .offset(x: GraphCell.x(row.column, maxColumns) - 9, y: rowHeight / 2 - 9)
-                            .help(collapsed ? "Expand merged branch" : "Collapse merged branch")
-                    }
-                }
             HStack(spacing: 4) {
-                ForEach(commit.refs, id: \.self) { label in
-                    RefBadge(label: label, color: Palette.lane(row?.column ?? 0))
+                ForEach(badges, id: \.label) { badge in
+                    RefBadge(label: badge.label, color: Palette.lane(row?.column ?? 0), hasRemote: badge.hasRemote)
                 }
-                Text(commit.subject)
+                subject
                     .lineLimit(1)
-                    .foregroundStyle(onCurrentBranch ? .primary : .secondary)
+                    .foregroundStyle(white ? AnyShapeStyle(Color.white) : onCurrentBranch ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, textOffset)
+            .frame(maxWidth: .infinity, minHeight: rowHeight, maxHeight: rowHeight, alignment: .leading)
+            .background(alignment: .leading) {
+                GraphCell(row: row, maxColumns: maxColumns, isMerge: isMerge, collapsed: collapsed)
+                    .frame(width: graphWidth, height: rowHeight)
+                    .overlay(alignment: .topLeading) {
+                        // 合并节点可点击：折叠 / 展开该合并带入的分支（与 Fork 一致）。
+                        if isMerge, let row {
+                            Button(action: onToggleCollapse) { Color.clear.frame(width: 16, height: 16).contentShape(Circle()) }
+                                .buttonStyle(.plain)
+                                .offset(x: GraphCell.x(row.column, maxColumns) - 8, y: rowHeight / 2 - 8)
+                                .help(collapsed ? "Expand merged branch" : "Collapse merged branch")
+                        }
+                    }
+            }
             .clipped()
             HStack(spacing: 5) {
-                Avatar(name: commit.author)
+                Avatar(name: commit.author, email: commit.email)
                 Text(commit.author).lineLimit(1)
             }
-            .frame(width: 150, alignment: .leading)
+            .frame(width: 155, alignment: .leading)
             Text(commit.shortSHA)
-                .font(.system(size: 12, weight: isHead ? .bold : .regular, design: .monospaced))
-                .frame(width: 72, alignment: .leading)
-            Text(Formatters.relativeDate.string(from: commit.date))
+                .frame(width: 76, alignment: .leading)
+            Text(Formatters.commitDate(commit.date))
                 .lineLimit(1)
-                .frame(width: 170, alignment: .leading)
+                .frame(width: 172, alignment: .leading)
         }
         .font(.system(size: 13, weight: isHead ? .bold : .regular))
+        .foregroundStyle(white ? AnyShapeStyle(Color.white) : AnyShapeStyle(.primary))
         .frame(height: rowHeight)
         .padding(.trailing, 8)
-        .background(selected ? Color.accentColor.opacity(0.3) : Color.clear)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(emphasized ? Color.accentColor : Color.primary.opacity(0.12))
+                    .padding(.horizontal, 5)
+            }
+        }
         .contentShape(Rectangle())
+    }
+
+    /// 标题：Conventional Commits 前缀加粗；有正文时在末尾显示 ↩（与 Fork 一致）。
+    private var subject: Text {
+        let prefixLength = commit.subjectPrefixLength
+        let split = commit.subject.index(commit.subject.startIndex, offsetBy: prefixLength)
+        var text = Text(commit.subject[..<split]).bold() + Text(commit.subject[split...])
+        if commit.hasBody { text = text + Text(" ↩").foregroundColor(.secondary) }
+        return text
+    }
+
+    /// 本地分支与同名远程分支指向同一提交时合并为一个标签（左侧带云朵小框），与 Fork 一致。
+    private var badges: [(label: RefLabel, hasRemote: Bool)] {
+        let names = Set(commit.refs.map(\.name))
+        var merged: Set<String> = []
+        var result: [(label: RefLabel, hasRemote: Bool)] = []
+        for label in commit.refs where label.kind == .head || label.kind == .local {
+            let remote = remotes.sorted().first { names.contains($0 + "/" + label.name) }
+            if let remote { merged.insert(remote + "/" + label.name) }
+            result.append((label, remote != nil))
+        }
+        for label in commit.refs where label.kind == .remote && !merged.contains(label.name) { result.append((label, false)) }
+        for label in commit.refs where label.kind == .tag { result.append((label, false)) }
+        return result
     }
 }
 
@@ -165,10 +212,10 @@ private struct GraphCell: View {
     let isMerge: Bool
     let collapsed: Bool
 
-    static let lineWidth: CGFloat = 1.2
+    static let lineWidth: CGFloat = 1.3
 
     static func x(_ column: Int, _ maxColumns: Int) -> CGFloat {
-        CGFloat(min(column, maxColumns - 1)) * laneWidth + laneWidth / 2 + 4
+        CGFloat(min(max(column, 0), maxColumns - 1)) * laneWidth + laneWidth / 2 + 7
     }
 
     var body: some View {
@@ -209,23 +256,23 @@ private struct GraphCell: View {
             let center = CGPoint(x: x(row.column), y: mid)
             let color = Palette.lane(row.column)
             if isMerge {
-                let radius: CGFloat = 6.5
+                let radius: CGFloat = 6
                 let circle = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
                 context.fill(circle, with: .color(Color(nsColor: .textBackgroundColor)))
                 context.stroke(circle, with: .color(color), lineWidth: Self.lineWidth + 0.2)
                 var chevron = Path()
                 if collapsed {
-                    chevron.move(to: CGPoint(x: center.x - 1.2, y: center.y - 3))
-                    chevron.addLine(to: CGPoint(x: center.x + 1.8, y: center.y))
-                    chevron.addLine(to: CGPoint(x: center.x - 1.2, y: center.y + 3))
+                    chevron.move(to: CGPoint(x: center.x - 1.2, y: center.y - 2.8))
+                    chevron.addLine(to: CGPoint(x: center.x + 1.6, y: center.y))
+                    chevron.addLine(to: CGPoint(x: center.x - 1.2, y: center.y + 2.8))
                 } else {
-                    chevron.move(to: CGPoint(x: center.x - 3, y: center.y - 1.2))
-                    chevron.addLine(to: CGPoint(x: center.x, y: center.y + 1.8))
-                    chevron.addLine(to: CGPoint(x: center.x + 3, y: center.y - 1.2))
+                    chevron.move(to: CGPoint(x: center.x - 2.8, y: center.y - 1.2))
+                    chevron.addLine(to: CGPoint(x: center.x, y: center.y + 1.6))
+                    chevron.addLine(to: CGPoint(x: center.x + 2.8, y: center.y - 1.2))
                 }
                 context.stroke(chevron, with: .color(color), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
             } else {
-                let radius: CGFloat = 3.5
+                let radius: CGFloat = 3
                 context.fill(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
                              with: .color(color))
             }
@@ -278,10 +325,10 @@ struct CommitDetailView: View {
     private func changes(_ detail: RepositoryModel.CommitDetail) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Avatar(name: detail.commit.author, size: 18)
+                Avatar(name: detail.commit.author, email: detail.commit.email, size: 18)
                 Text(detail.commit.author)
-                Text(detail.commit.shortSHA).foregroundStyle(.secondary).font(.system(size: 12, design: .monospaced))
-                Text(Formatters.relativeDate.string(from: detail.commit.date)).foregroundStyle(.secondary)
+                Text(detail.commit.shortSHA).foregroundStyle(.secondary)
+                Text(Formatters.commitDate(detail.commit.date)).foregroundStyle(.secondary)
                 Text(detail.commit.subject).lineLimit(1)
                 Spacer()
             }
@@ -309,48 +356,73 @@ struct CommitDetailView: View {
     }
 }
 
+/// Commit 页：与 Fork 一致，左侧为右对齐的大写小标签，右侧为内容，提交说明在分隔线下方。
 private struct CommitInfoView: View {
     let detail: RepositoryModel.CommitDetail
 
+    private let labelWidth: CGFloat = 76
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(detail.message)
-                    .font(.system(size: 14, weight: .medium))
-                    .textSelection(.enabled)
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                     GridRow {
-                        Text("Author").foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            Avatar(name: detail.commit.author)
-                            Text("\(detail.commit.author) <\(detail.commit.email)>")
+                        Color.clear.frame(width: labelWidth, height: 1)
+                        caption("AUTHOR")
+                    }
+                    GridRow(alignment: .center) {
+                        Avatar(name: detail.commit.author, email: detail.commit.email, size: 40)
+                            .frame(width: labelWidth, alignment: .trailing)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(detail.commit.author).font(.system(size: 14, weight: .medium))
+                                Text(detail.commit.email).font(.system(size: 12)).foregroundStyle(.secondary)
+                            }
+                            Text(Formatters.longDate(detail.commit.date)).font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                     }
-                    GridRow { Text("Date").foregroundStyle(.secondary); Text(Formatters.relativeDate.string(from: detail.commit.date)) }
+                    .padding(.bottom, 6)
                     if !detail.committer.isEmpty, detail.committer != detail.commit.author {
-                        GridRow { Text("Committer").foregroundStyle(.secondary); Text(detail.committer) }
-                    }
-                    GridRow {
-                        Text("SHA").foregroundStyle(.secondary)
-                        Text(detail.commit.sha).font(.system(size: 12, design: .monospaced))
-                    }
-                    GridRow {
-                        Text("Parents").foregroundStyle(.secondary)
-                        Text(detail.commit.parents.map { String($0.prefix(7)) }.joined(separator: ", "))
-                            .font(.system(size: 12, design: .monospaced))
+                        row("COMMITTER") { Text(detail.committer) }
                     }
                     if !detail.commit.refs.isEmpty {
-                        GridRow {
-                            Text("Refs").foregroundStyle(.secondary)
-                            HStack { ForEach(detail.commit.refs, id: \.self) { RefBadge(label: $0, color: Palette.lane(0)) } }
+                        row("REFS") {
+                            HStack(spacing: 4) {
+                                ForEach(detail.commit.refs, id: \.self) { RefBadge(label: $0, color: Color.secondary) }
+                            }
+                        }
+                    }
+                    row("SHA") { Text(detail.commit.sha) }
+                    row("PARENTS") {
+                        HStack(spacing: 8) {
+                            ForEach(detail.commit.parents, id: \.self) { Text($0.prefix(7)).foregroundStyle(Color.accentColor).underline() }
                         }
                     }
                 }
                 .textSelection(.enabled)
+                .padding(.vertical, 14)
+                Divider()
+                Text(detail.message)
+                    .font(.system(size: 14, weight: .medium))
+                    .textSelection(.enabled)
+                    .padding(.leading, labelWidth + 14)
+                    .padding(.vertical, 14)
+                Divider()
             }
-            .font(.system(size: 13))
-            .padding(16)
+            .font(.system(size: 12))
+            .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            caption(title).frame(width: labelWidth, alignment: .trailing)
+            content()
         }
     }
 }
