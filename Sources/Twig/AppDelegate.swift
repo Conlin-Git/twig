@@ -69,6 +69,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let controller: WorkspaceWindowController
                 if let target {
                     controller = target
+                } else if request.placement == .newWindow,
+                          let existing = WorkspaceWindowController.containing(infos.map(\.root)) {
+                    // 要打开的仓库已全部在某个窗口里（如 Jiraboard 重复点击）：切到那个窗口和标签，不再新开。
+                    controller = existing
                 } else if let empty = WorkspaceWindowController.all.first(where: { $0.workspace.repositories.isEmpty }) {
                     // 空状态窗口（Repository Manager）直接用来打开仓库，与 Fork 一致。
                     controller = empty

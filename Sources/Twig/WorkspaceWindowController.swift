@@ -200,6 +200,20 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         controller.window?.makeKeyAndOrderFront(nil)
     }
 
+    /// 已打开全部这些仓库的窗口：优先仓库恰好一致的，其次最靠前的。
+    static func containing(_ roots: [URL]) -> WorkspaceWindowController? {
+        let order = NSApp.orderedWindows
+        let candidates = all
+            .filter { controller in
+                let open = Set(controller.workspace.repositories.map(\.info.root))
+                return !roots.isEmpty && roots.allSatisfy(open.contains)
+            }
+            .sorted { lhs, rhs in
+                (order.firstIndex { $0 === lhs.window } ?? .max) < (order.firstIndex { $0 === rhs.window } ?? .max)
+            }
+        return candidates.first { $0.workspace.repositories.count == Set(roots).count } ?? candidates.first
+    }
+
     func add(_ infos: [RepositoryInfo]) {
         workspace.add(infos)
         Recents.add(infos.map(\.root.path))
