@@ -1,102 +1,111 @@
 # Twig
 
-Twig 是一个 Fork 风格的 macOS Git 客户端。它解决的问题是：外部应用（如 Jiraboard）可以一次调用，就在**一个新窗口**里把多个仓库全部以标签页打开。
+Twig 是一款原生 macOS Git 客户端。你可以把同一项目的多个仓库放进一个窗口，在各自的标签页里检查改动、整理提交和同步分支。遇到合并冲突时，可以逐块选择要保留的代码，并在写回文件前预览结果。
 
-## 界面（对照 Fork）
+**[下载 Twig for macOS（DMG）](https://github.com/Conlin-Git/twig/releases/latest/download/Twig.dmg)** · [查看版本记录](https://github.com/Conlin-Git/twig/releases)
 
-| 区域 | 内容 |
+![Twig 工作区。顶部打开了 Tidebook 和 HarborKit 两个仓库，中间是未暂存与已暂存的文件，右侧显示预报时长的代码改动。](docs/images/workspace.png)
+
+*三张图均截自 Twig。潮汐预报应用 Tidebook、配套仓库 HarborKit，以及图中的作者、分支、提交和代码均为虚构的演示数据。*
+
+## 安装与第一次提交
+
+1. 当前发布的安装包适用于搭载 Apple 芯片的 Mac，系统要求为 macOS 14 或更高版本。打开下载的 `Twig.dmg`，将 **Twig.app** 拖入「应用程序」，然后启动 Twig。
+2. 按 **⌘O** 选择本地 Git 仓库。打开 **Local Changes**（**⌘1**），从 **Unstaged** 选一个文件。右侧会显示新旧行号，并突出显示一行中发生变化的词。
+3. 双击文件，或选中文件后点 **Stage**，将改动加入暂存区。在 **Staged** 里点选文件，可以复核这次将要提交的内容。上图中，文档和测试已暂存，正在查看的 `TideWindow.swift` 仍在工作区。
+4. 填写 **Commit subject**，需要时在 **Description** 补充说明，然后按 **⌘↩** 提交。要修订最近一次提交，可勾选 **Amend**。
+
+安装后，Twig 会定期从 GitHub Releases 检查更新。也可以打开 **Twig → Check for Updates…**，发现新版本后选择 **Install and Relaunch**。
+
+## 在一个窗口管理多个仓库
+
+按 **⌘T** 或点击标签栏的 **+** 添加仓库，按 **⇧⌘O** 在独立窗口打开。把标签拖到另一个 Twig 窗口可以把相关仓库放在一起，拖出窗口则将它拆开。切换标签后，侧边栏里的分支、远程和暂存区都随当前仓库切换。
+
+需要同时维护同一仓库的两个分支时，可以右键本地分支，选择 **Checkout as Worktree…**，或通过 **Repository → New Worktree…** 创建工作树和新分支。之后从侧边栏的 **Worktrees** 打开对应目录，就能在单独的标签页处理该分支的改动。
+
+## 查看提交历史
+
+打开 **All Commits**（**⌘2**）可以沿提交图追踪分支从哪里分出、又在哪里合并。每行显示提交说明、作者、短 SHA 和日期，分支与标签直接标在对应提交旁。选中提交，下方的 **Commit** 显示提交信息，**Changes** 列出这次提交涉及的文件和差异。
+
+![Twig 提交历史。图中能看到站点搜索和潮汐图表两条分支合入主线，下方展开了所选提交对 Forecast.md 的修改。](docs/images/history.png)
+
+图中选中了 `feature/forecast` 的最新提交。要确认这次改动写了什么，可以在下方点开 `Forecast.md`。要核对从这次提交到当前工作区又改了什么，可以右键提交，选择 **Compare to Local Changes**。
+
+## 合并分支与解决冲突
+
+先切到接收改动的目标分支，再右键要合入的来源分支，选择 **Merge into '目标分支'…**。例如，将夜间图表功能合入主线时，当前分支应是 `main`，右键的是 `feature/night-chart`。
+
+![Twig 内置合并工具。左侧是功能分支的夜间配色，右侧是主线的日间配色，下方预览中有两处待解决的冲突。](docs/images/merge-conflicts.png)
+
+1. 合并遇到冲突时，窗口顶部会显示剩余的冲突文件数。点 **Resolve** 定位文件，可以直接采用某一侧的完整版本。对于双方都修改过的文本文件，还可以选择 **Merge in Twig**。
+2. 在内置工具中，先看两个面板上方的分支名，再点击每个冲突块中要保留的一侧。两侧都需要时，按希望它们出现在结果中的顺序依次点选。下方同步预览合并后的文件。
+3. 上图的配色和时间刻度是两个独立的冲突块，可以分别取自不同分支。所有块都选好后，点 **Resolve** 写回并暂存该文件。解决完普通合并的全部冲突后，检查暂存区并提交，即可完成合并。
+
+**Revert** 和 **Cherry-pick** 也可能遇到冲突。前者用一次反向修改撤销所选提交，后者把所选提交的改动应用到当前分支。对合并提交执行这两种操作时，需在 **Mainline parent** 选择作为比较基准的父提交。操作暂停后，顶部会按当前状态提供 **Continue**、**Skip** 或 **Abort**。
+
+## 其他常用操作
+
+| 任务 | 在 Twig 中的入口 |
 | --- | --- |
-| 左侧整高侧边栏 | 仓库名与 ⋯ 菜单、Local Changes (N)、All Commits、Filter、Branches（按 `/` 分目录、ahead/behind）、Remotes |
-| 工具栏 | Fetch / Pull / Push，中间活动框显示仓库名和当前分支（下拉可切换分支），执行中显示进度 |
-| 标签栏 | 一个仓库一个标签，worktree 显示为 `主仓库: 工作树`；悬停出现关闭按钮，`+` 打开新仓库；标签（单仓库窗口拖活动框）拖到另一个窗口的标签栏或活动框即并入该窗口，拖到窗口外松开则拆出为独立窗口 |
-| Local Changes | Unstaged / Staged 文件树（Stage / Unstage、双击切换、右键菜单），右侧 diff（双行号、单词级高亮），底部提交区（Commit subject、Description、Amend、⌘↩ 提交） |
-| All Commits | 提交图（泳道、合并节点）、ref 标签、作者、SHA、日期；下方 Commit / Changes 详情与文件 diff |
+| 同步远程 | 工具栏提供 **Fetch**、**Pull**、**Push**。在 **Repository** 菜单中按住 **⌥** 可使用对应的快捷操作。 |
+| 管理分支和标签 | 在侧边栏双击本地分支切换，双击远程分支建立本地跟踪分支。右键分支可设置上游、重命名或合并，右键提交可从该位置创建分支或标签。 |
+| 整理提交 | 右键提交可发起交互式 Rebase，调整提交顺序、修改说明或合并提交。**Reset** 提供 Soft、Mixed、Hard 三种模式，其中 Hard 会同时重置暂存区和已跟踪文件的工作区改动。 |
+| 暂时收起改动 | 通过 **Repository → Save Stash…** 保存当前改动，也可以在文件列表中只储藏选中的文件。之后从侧边栏 **Stashes** 恢复。 |
+| 交换补丁 | 从文件或提交的右键菜单保存补丁，用 **Repository → Apply Patch…** 将补丁应用到当前仓库。 |
 
-本期支持的操作：查看改动、暂存/取消暂存、提交（含 Amend）、Fetch、Pull、Push、切换分支（双击本地分支、活动框下拉；双击远程分支会建立跟踪分支后检出）、合并（右键分支 › Merge into '当前分支'…，冲突时可选用一侧、在 Twig 内逐块合并或用外部工具，提示条可 Abort）。
+## 从终端或其他应用打开仓库
 
-与 Fork 对齐的 git 操作（只做 Fork 有的，选项与 Fork 弹窗一致）：
+以下示例假设两个仓库都位于 `~/Projects`，使用时换成自己的路径。
 
-| 位置 | 操作 |
-| --- | --- |
-| 提交右键 | New Branch / New Tag、Rebase 到此处、交互式 Rebase（Pick/Edit/Reword/Squash/Fixup/Drop、上下移动）、Reset（Soft/Mixed/Hard）、Checkout Commit、Cherry-pick / Revert（合并提交选父提交、可不提交、-x、冲突预判）、Save as Patch、Compare to Local Changes、Copy Commit SHA（⌘C） |
-| 分支右键 | Checkout、Fast-Forward 到上游、Pull / Push、Merge / Rebase / 交互式 Rebase、New Branch / Tag、Tracking（设置/移除上游）、Rename、Delete（可同时删远程分支）、Copy Branch Name；远程分支另有 Pull into、Delete 远程分支 |
-| 远程 / 标签 / 储藏 | 远程：Fetch、Edit、Delete、Add New Remote；标签：Checkout、Push、Merge / Rebase、Delete（可同时删远程）；储藏：Save（Stage new files）、Apply（可应用后删除）、Rename、Delete |
-| 工作树 | 侧边栏 Worktrees（其他工作树）：Open（在当前窗口新开标签）、Show in Finder、Delete（有改动时再确认强制删除）、Copy Path；本地分支 › Checkout as Worktree…；Repository › New Worktree…（Start at + 新分支名，默认位置 `仓库名-worktrees/分支名`） |
-| 本地改动右键 | Open、Show in Finder、Stage / Unstage（All）、Discard Changes、Ignore（文件 / 同扩展名 / 自定义规则）、Stash 选中文件、Save as Patch、Copy Path |
-| Repository 菜单 | Fetch…（可 Fetch all remotes）、Quick Fetch / Pull / Push（按住 ⌥）、Pull（Stash and reapply）、Push（Push all tags、Force push）、Save Stash、New Branch、New Tag、New Worktree、Apply Patch |
-| 进行中的操作 | Rebase / Cherry-pick / Revert 冲突或 edit 停下时，提示条提供 Abort / Skip / Continue，冲突解决与合并共用 |
+```bash
+# 从终端一次打开两个仓库，各占一个标签页
+open -a Twig "$HOME/Projects/Tidebook" "$HOME/Projects/HarborKit"
 
-所有 git 命令参数集中在 `TwigCore/Operations.swift`，`swift test` 会在临时仓库中逐条真实执行并核对结果。
-
-## 开放接口
-
-### URL Scheme（推荐）
-
-```
-twig://open?path=<仓库1>&path=<仓库2>&...            # 新开一个窗口，全部仓库作为标签，选中第一个
-twig://open?window=current&path=<仓库>              # 加入最前面的 Twig 窗口
+# 使用随应用提供的命令，将仓库加入当前窗口
+"/Applications/Twig.app/Contents/Resources/twig" -c "$HOME/Projects/HarborKit"
 ```
 
-- `path` 可重复，需 URL 编码；也接受 `repo` 作为别名，支持 `~`。
-- 仓库子目录会解析到仓库根目录；同一仓库重复传入只开一个标签。
-- 新窗口方式打开时，如果已有窗口包含全部要打开的仓库（例如重复点击），不再新开窗口，而是切到该窗口并选中第一个仓库的标签；优先选仓库恰好一致的窗口。
-- 不存在或不是 git 仓库的路径会弹出提示，不影响其余仓库。
+要从脚本、启动器或其他 macOS 应用打开一组仓库，可以使用 `twig://open`。每个仓库传一个 `path` 参数，默认作为一组打开。若已有窗口包含全部指定仓库，Twig 会复用该窗口并选中第一个仓库。传入 `window=current` 则将仓库加入当前窗口。路径可以指向仓库子目录，同一仓库传入多次只会打开一个标签页。
 
-Swift 调用示例（Jiraboard 中替换 `ForkWindowOpener`）：
+```bash
+open 'twig://open?window=new&path=~/Projects/Tidebook&path=~/Projects/HarborKit'
+```
+
+<details>
+<summary>在 Swift 中生成打开链接</summary>
+
+用 `URLQueryItem` 传递本地路径，可以正确处理空格和中文目录名。通过包标识 `com.conlin.Twig` 可以查询是否已安装 Twig。
 
 ```swift
-var components = URLComponents()
-components.scheme = "twig"
-components.host = "open"
-components.queryItems = [URLQueryItem(name: "window", value: "new")]
-    + urls.map { URLQueryItem(name: "path", value: $0.path) }
-NSWorkspace.shared.open(components.url!)
+import AppKit
+
+func openInTwig(_ repositories: [URL]) {
+    var link = URLComponents()
+    link.scheme = "twig"
+    link.host = "open"
+    link.queryItems = repositories.map { URLQueryItem(name: "path", value: $0.path) }
+    if let url = link.url {
+        NSWorkspace.shared.open(url)
+    }
+}
 ```
 
-检测是否安装：`NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.conlin.Twig")`。
+</details>
 
-### 命令行
+## 从源码构建与验证
 
-```
-Twig.app/Contents/Resources/twig [-c|--current-window] [仓库路径...]
-```
-
-### Finder / open 命令
-
-`open -a Twig 目录1 目录2`：一次多个目录会在新窗口打开，单个目录加入当前窗口（与 Fork 一致）。
-
-## 构建
+在仓库根目录使用 Swift 5.10 或更高版本构建和测试。
 
 ```bash
-./scripts/build.sh            # 生成 .build/app.noindex/Twig.app（不进 Spotlight）
-./scripts/build.sh --install  # 安装到 ~/Applications、注册 twig://，并删除构建副本（本机只保留一份）
-swift test                    # 解析、提交图、打开请求与 git 往返测试
+./scripts/build.sh            # 生成 .build/app.noindex/Twig.app
+./scripts/build.sh --install  # 构建并安装到 ~/Applications
+swift test                    # 运行常规测试
 ```
 
-图标由 `scripts/make-icon.swift` 生成。
-
-## 检查更新与发版
-
-- 更新源是 GitHub Releases（`Info.plist` 的 `TwigUpdateRepository`，默认 `Conlin-Git/twig`）。
-- 启动时每 24 小时自动检查一次，有新版才提示；菜单 **Twig › Check for Updates…** 可手动检查。
-- 选择 **Install and Relaunch** 会下载 `Twig-<版本>.zip`，校验包标识、版本号与签名完整性，退出后原位替换并重新打开（失败时恢复旧版），本机始终只有一份。
-- 发版：修改 `Resources/Info.plist` 的 `CFBundleShortVersionString` 并提交推送，然后执行：
+大仓库压力测试会在临时 Git 仓库中滚动包含 12,000 个文件的列表，逐个解决 1,000 个冲突文件，采样内存，并核对最终合并提交的两个父提交和文件树。[查看压力测试源码](Tests/TwigCoreTests/LargeRepositoryTests.swift)
 
 ```bash
-./scripts/release.sh [说明文件]   # 不传说明文件时由 GitHub 自动生成
+TWIG_STRESS=1 swift test -c release --filter LargeRepositoryTests
 ```
 
-每个 Release 附带两个文件：`Twig-<版本>.zip` 供应用内更新，`Twig.dmg` 供手动安装。DMG 文件名固定，最新版下载链接始终是：
-
-https://github.com/Conlin-Git/twig/releases/latest/download/Twig.dmg
-
-
-
-### 自检模式
-
-不需要屏幕录制权限，不激活应用，窗口放在屏幕外：
-
-```bash
-Twig --snapshot /tmp/shot [--commits] [--select 路径前缀] [--sheet pull|push|track|merge:分支|mergetool] [--merge 分支] [--about] ("twig://open?..." | 仓库路径...)   # 不给仓库时截空状态窗口
-Twig --snapshot /tmp/shot --exercise <仓库>   # 依次执行暂存、提交、推送、检出、切换分支（会真实修改该仓库）
-```
+维护者发布新版时，先更新 `Resources/Info.plist` 中的 `CFBundleShortVersionString`，提交并推送，再执行 [发布脚本](scripts/release.sh)。脚本会为该版本创建 GitHub Release，附上供手动安装的 DMG 和供应用内更新的 ZIP。
