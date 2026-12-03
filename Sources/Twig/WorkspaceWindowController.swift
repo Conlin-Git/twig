@@ -276,7 +276,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         }
         if action == #selector(saveStash(_:)) {
             guard let repo = selected else { return false }
-            return !repo.isBusy && !repo.isMerging && !repo.status.all.isEmpty
+            return !repo.isBusy && !repo.isMerging && !repo.status.isEmpty
         }
         if [#selector(newBranch(_:)), #selector(newTag(_:)), #selector(newWorktree(_:))].contains(action) {
             guard let repo = selected else { return false }

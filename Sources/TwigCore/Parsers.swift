@@ -8,14 +8,15 @@ private func nulFields(_ data: Data) -> [String] {
 public enum StatusParser {
     public static func parse(_ data: Data) -> WorkingStatus {
         let fields = nulFields(data)
-        var status = WorkingStatus()
+        var staged: [FileChange] = [], unstaged: [FileChange] = []
         var index = 0
         while index < fields.count {
-            let entry = Array(fields[index])
+            let entry = fields[index].utf8
             index += 1
             guard entry.count >= 4 else { continue }
-            let x = entry[0], y = entry[1]
-            let path = String(entry[3...])
+            let x = Character(UnicodeScalar(entry[entry.startIndex]))
+            let y = Character(UnicodeScalar(entry[entry.index(after: entry.startIndex)]))
+            let path = String(decoding: entry.dropFirst(3), as: UTF8.self)
             var oldPath: String?
             if "RC".contains(x) || "RC".contains(y), index < fields.count {
                 oldPath = fields[index]
@@ -23,25 +24,25 @@ public enum StatusParser {
             }
             if x == "!" { continue }
             if x == "?" {
-                status.unstaged.append(FileChange(path: path, kind: .untracked, staged: false))
+                unstaged.append(FileChange(path: path, kind: .untracked, staged: false))
                 continue
             }
             if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") {
-                status.unstaged.append(FileChange(path: path, kind: .conflicted, staged: false, conflictCode: String([x, y])))
+                unstaged.append(FileChange(path: path, kind: .conflicted, staged: false, conflictCode: String([x, y])))
                 continue
             }
             if x != " " {
-                status.staged.append(FileChange(path: path, oldPath: "RC".contains(x) ? oldPath : nil,
+                staged.append(FileChange(path: path, oldPath: "RC".contains(x) ? oldPath : nil,
                                                 kind: ChangeKind(code: x), staged: true))
             }
             if y != " " {
-                status.unstaged.append(FileChange(path: path, kind: ChangeKind(code: y), staged: false))
+                unstaged.append(FileChange(path: path, oldPath: "RC".contains(y) ? oldPath : nil, kind: ChangeKind(code: y), staged: false))
             }
         }
         let order: (FileChange, FileChange) -> Bool = { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-        status.staged.sort(by: order)
-        status.unstaged.sort(by: order)
-        return status
+        staged.sort(by: order)
+        unstaged.sort(by: order)
+        return WorkingStatus(staged: staged, unstaged: unstaged)
     }
 }
 
@@ -125,11 +126,11 @@ public enum LogParser {
 /// `git show --name-status -z`
 public enum NameStatusParser {
     public static func parse(_ data: Data) -> [FileChange] {
-        let fields = nulFields(data).map { $0.trimmingCharacters(in: .newlines) }
+        let fields = nulFields(data)
         var files: [FileChange] = []
         var index = 0
         while index < fields.count {
-            let code = fields[index]
+            let code = fields[index].trimmingCharacters(in: .newlines)
             index += 1
             guard let first = code.first, first.isLetter, index < fields.count else { continue }
             if first == "R" || first == "C" {

@@ -331,7 +331,7 @@ struct CherryPickSheet: View {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Commit to apply") { commitLabel(commit.sha, commit.subject) }
                 if isMerge {
-                    FieldRow(label: "Parent to skip") {
+                    FieldRow(label: "Mainline parent") {
                         Picker("", selection: $mainline) {
                             ForEach(Array(commit.parents.enumerated()), id: \.offset) { index, sha in
                                 Text("\(sha.prefix(7)) \(parentSubjects[sha] ?? "")").tag(index + 1)
@@ -353,7 +353,8 @@ struct CherryPickSheet: View {
         }
         .task(id: mainline) {
             willConflict = nil
-            willConflict = await repo.willConflict(commit, mainline: mainline, revert: revert)
+            let prediction = await repo.willConflict(commit, mainline: mainline, revert: revert)
+            if !Task.isCancelled { willConflict = prediction }
         }
         .task {
             for sha in commit.parents {
@@ -511,6 +512,7 @@ struct CompareSheet: View {
     @ObservedObject var repo: RepositoryModel
     let commit: Commit
     @State private var files: [FileChange] = []
+    @State private var rows: [FileTreeRow] = []
     @State private var selection: String?
     @State private var diff: [DiffLine] = []
     @State private var loading = true
@@ -528,7 +530,7 @@ struct CompareSheet: View {
             Divider()
             HSplitView {
                 List(selection: $selection) {
-                    ForEach(FileTree.rows(for: files)) { row in
+                    ForEach(rows) { row in
                         FileTreeRowView(row: row).tag(row.id).listRowSeparator(.hidden)
                     }
                 }
@@ -551,13 +553,16 @@ struct CompareSheet: View {
         }
         .frame(width: 960, height: 620)
         .task {
-            files = await repo.compareFiles(commit)
+            let changes = await repo.compareFiles(commit)
+            rows = await Task.detached { FileTree.rows(for: changes) }.value
+            files = changes
             selection = files.first?.id
             loading = false
         }
         .task(id: selection) {
             guard let file = files.first(where: { $0.id == selection }) else { diff = []; return }
-            diff = await repo.compareDiff(commit, file: file)
+            let lines = await repo.compareDiff(commit, file: file)
+            if !Task.isCancelled { diff = lines }
         }
     }
 }
@@ -574,7 +579,7 @@ struct SaveStashSheet: View {
     var body: some View {
         SheetFrame(title: "Save stash", subtitle: files.isEmpty ? "Save your local changes to a new stash"
                        : "Save \(files.count) selected file\(files.count == 1 ? "" : "s") to a new stash",
-                   actionTitle: "Save Stash", actionDisabled: repo.status.all.isEmpty) {
+                   actionTitle: "Save Stash", actionDisabled: repo.status.isEmpty) {
             let text = message, stage = stageNewFiles
             Task { await repo.saveStash(message: text, files: files, stageNewFiles: stage) }
         } content: {

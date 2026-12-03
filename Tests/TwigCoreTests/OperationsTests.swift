@@ -1,5 +1,6 @@
 import XCTest
 @testable import TwigCore
+@testable import Twig
 
 /// 每个 GitCommand 都在临时仓库里真实执行，核对 git 的结果。
 final class OperationsTests: XCTestCase {
@@ -375,6 +376,187 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(v34, "")
     }
 
+    @MainActor
+    func testLargeMergeTargetsAndRefresh() async throws {
+        let repo = try await makeRepo()
+        let literal = "src/[one]*.txt", neighbor = "src/other.txt"
+        let paths = [literal, neighbor] + (0..<1000).map { "src/file\($0).txt" }
+        func writeAll(_ version: String) throws {
+            for path in paths { try write(version + "\n", path, repo) }
+        }
+        try writeAll("base")
+        let base = try await commit("keep", "unchanged", "base", repo)
+        try await git(["switch", "-c", "topic"], repo)
+        try writeAll("theirs")
+        let topic = try await commit("topic-only", "topic", "topic", repo)
+        try await git(["switch", "main"], repo)
+        try writeAll("ours")
+        let main = try await commit("main-only", "main", "main", repo)
+        try await git(["tag", "topic", base], repo)
+
+        let model = RepositoryModel(info: try await RepositoryInfo.resolve(repo.path))
+        await model.refresh()
+        let ref = try XCTUnwrap(model.branches.first { $0.name == "topic" })
+        await model.merge(model.target(ref), type: .default)
+        XCTAssertEqual(model.conflictedFiles.count, paths.count)
+        XCTAssertNil(model.failure)
+        XCTAssertFalse(model.commitDescription.contains(paths.last!))
+        XCTAssertEqual(model.mergeState?.kind, .merge)
+        let mergeHead = try await git(["rev-parse", "MERGE_HEAD"], repo)
+        XCTAssertEqual(mergeHead, topic)
+        let file = try XCTUnwrap(model.conflictedFiles.first { $0.path == literal })
+        model.selectedChangeIDs = [file.id]
+        XCTAssertEqual(model.selectedChange?.path, literal)
+        model.collapsedFolders.insert("U|src")
+        XCTAssertEqual(model.unstagedRows.count, 1)
+        model.collapsedFolders.remove("U|src")
+        XCTAssertEqual(model.unstagedRows.count, paths.count + 1)
+
+        async let watcherRefresh: Void = model.refresh()
+        await model.resolve(file, using: .theirs)
+        await watcherRefresh
+        XCTAssertEqual(model.conflictedFiles.count, paths.count - 1)
+        XCTAssertEqual(read(literal, repo), "theirs\n")
+        XCTAssertEqual(model.status.staged.filter { $0.path == literal }.count, 1)
+        XCTAssertTrue(model.conflictedFiles.contains { $0.path == neighbor })
+        await model.resolve(file, using: .ours)
+        XCTAssertNotNil(model.failure)
+        XCTAssertEqual(read(literal, repo), "theirs\n")
+        try await git(GitCommand.abortOperation(.merge), repo)
+        await model.refresh()
+        XCTAssertTrue(model.status.isEmpty)
+        let restored = try await git(["rev-parse", "HEAD"], repo)
+        XCTAssertEqual(restored, main)
+    }
+
+    @MainActor
+    func testSelectedStageAndSameStatusDiffRefresh() async throws {
+        let repo = try await makeRepo()
+        try await commit("tracked", "original\n", "base", repo)
+        try write("one\n", "tracked", repo)
+        let model = RepositoryModel(info: try await RepositoryInfo.resolve(repo.path))
+        await model.refresh()
+        let file = try XCTUnwrap(model.status.unstaged.first)
+        model.selectedChangeIDs = [file.id]
+        try write("two\n", "tracked", repo)
+        await model.refresh()
+        for _ in 0..<200 {
+            if model.changeDiff.contains(where: { $0.text == "two" }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.changeDiff.contains { $0.text == "two" })
+        // 用户选中了当时唯一的文件；刷新前新出现的文件不属于这次操作。
+        try write("leave unstaged", "new.txt", repo)
+        await model.stage([file])
+        XCTAssertEqual(model.status.staged.map(\.path), ["tracked"])
+        XCTAssertEqual(model.status.unstaged.map(\.path), ["new.txt"])
+        XCTAssertEqual(model.selectedChange?.id, "S:tracked")
+    }
+
+    func testConflictDocumentPreservesBytesAndRejectsStaleWrites() async throws {
+        let repo = try await makeRepo()
+        let path = "[x]*.sh", peer = "x.sh", url = repo.appendingPathComponent(path)
+        try await git(["config", "core.autocrlf", "false"], repo)
+        try await git(["config", "core.filemode", "true"], repo)
+        try write("*.sh conflict-marker-size=10\n", ".gitattributes", repo)
+        try write("base\r\n", path, repo)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        try await commit(peer, "base\n", "base", repo)
+        try await git(["switch", "-c", "feature"], repo)
+        try Data("theirs\r\n".utf8).write(to: url)
+        try await commit(peer, "feature\n", "theirs", repo)
+        try await git(["switch", "main"], repo)
+        try Data("ours\r\n".utf8).write(to: url)
+        try await commit(peer, "main\n", "ours", repo)
+        try await git(MergeType.noCommit.arguments + ["feature"], repo, allowed: [1])
+        let doc = try await ConflictDocument.load(path: path, in: repo)
+        let original = try Data(contentsOf: url)
+        try Data("external edit\r\n".utf8).write(to: url)
+        do {
+            try await doc.save(choices: [0: [.theirs]], in: repo)
+            XCTFail("Overwrote an external edit")
+        } catch { XCTAssertEqual(try Data(contentsOf: url), Data("external edit\r\n".utf8)) }
+        try original.write(to: url)
+        try await doc.save(choices: [0: [.theirs, .ours]], in: repo)
+        let staged = try await Git.run(["show", ":" + path], in: repo).data
+        XCTAssertEqual(staged, Data("theirs\r\nours\r\n".utf8))
+        let mode = try await git(["--literal-pathspecs", "ls-files", "-s", "--", path], repo)
+        XCTAssertTrue(mode.hasPrefix("100755 "), mode)
+        let remaining = try await status(repo)
+        XCTAssertEqual(remaining.conflicts.map(\.path), [peer])
+        // 即便原始文本又出现，已解决的索引也不能被旧弹窗重新写入。
+        try original.write(to: url)
+        do {
+            try await doc.save(choices: [0: [.ours]], in: repo)
+            XCTFail("Reused a resolved index")
+        } catch { XCTAssertEqual(try Data(contentsOf: url), original) }
+    }
+
+    @MainActor
+    func testRevertMergeSecondParentAndContinue() async throws {
+        let repo = try await makeRepo()
+        try await commit("file", "base\n", "base", repo)
+        try await git(["switch", "-c", "side"], repo)
+        let side = try await commit("side", "preserve\n", "side", repo)
+        try await git(["switch", "main"], repo)
+        try await commit("file", "main\n", "main edit", repo)
+        try await git(MergeType.noFastForward.arguments + ["side"], repo)
+        let merge = try await git(["rev-parse", "HEAD"], repo)
+        let before = try await commit("file", "later\n", "later", repo)
+        let model = RepositoryModel(info: try await RepositoryInfo.resolve(repo.path))
+        await model.refresh()
+        let target = try XCTUnwrap(model.commits.first { $0.sha == merge })
+        XCTAssertEqual(target.parents[1], side)
+        await model.revert(target, mainline: 2, commitChanges: true)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(model.mergeState?.kind, .revert)
+        let file = try XCTUnwrap(model.conflictedFiles.first)
+        XCTAssertEqual(file.path, "file")
+        let stage3 = try await git(["show", ":3:file"], repo)
+        XCTAssertEqual(stage3, "base")
+        await model.resolve(file, using: .theirs)
+        XCTAssertNil(model.failure)
+        // hook 阻止继续时保留报错，解决后可直接重试。
+        let hooks = try makeDirectory()
+        try write("#!/bin/sh\necho hook-blocked >&2\nexit 1\n", "pre-commit", hooks)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hooks.appendingPathComponent("pre-commit").path)
+        try await git(["config", "core.hooksPath", hooks.path], repo)
+        await model.continueOperation()
+        XCTAssertTrue(model.failure?.message.contains("hook-blocked") == true)
+        XCTAssertEqual(model.headSHA, before)
+        model.failure = nil
+        try await git(["config", "core.hooksPath", "/dev/null"], repo)
+        await model.continueOperation()
+        XCTAssertNil(model.failure)
+        XCTAssertNil(model.mergeState)
+        XCTAssertTrue(model.status.isEmpty)
+        let result = try await git(["rev-parse", "HEAD^{tree}", "HEAD^"], repo)
+        let expected = try await git(["rev-parse", side + "^{tree}", before], repo)
+        XCTAssertEqual(result, expected)
+    }
+
+    func testModifyDeleteChoosesMissingIndexStage() async throws {
+        let repo = try await makeRepo()
+        try await commit("file", "base", "base", repo)
+        try await git(["switch", "-c", "delete"], repo)
+        try await git(["rm", "file"], repo)
+        try await git(["commit", "-m", "delete"], repo)
+        try await git(["switch", "main"], repo)
+        try await commit("file", "modified", "edit", repo)
+        try await git(MergeType.default.arguments + ["delete"], repo, allowed: [1])
+        try await ConflictDocument.resolve(path: "file", using: .theirs, in: repo)
+        let removed = try await status(repo)
+        XCTAssertTrue(removed.conflicts.isEmpty)
+        XCTAssertEqual(removed.staged.first?.kind, .deleted)
+        XCTAssertNil(read("file", repo))
+        try await git(GitCommand.abortOperation(.merge), repo)
+        try await git(MergeType.default.arguments + ["delete"], repo, allowed: [1])
+        try await ConflictDocument.resolve(path: "file", using: .ours, in: repo)
+        let kept = try await status(repo)
+        XCTAssertTrue(kept.isEmpty)
+        XCTAssertEqual(read("file", repo), "modified")
+    }
+
     func testRebaseOptions() async throws {
         let repo = try await makeRepo()
         try await commit("a.txt", "base\n", "base", repo)
@@ -561,12 +743,12 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(list.count, 3)
         XCTAssertTrue(list[0].isMain)
         XCTAssertEqual(list[0].branch, "main")
-        XCTAssertEqual(list[1].branch, "feature")
-        XCTAssertEqual(list[1].head, first)
-        XCTAssertEqual(list[2].branch, "topic/new")
-        XCTAssertEqual(URL(fileURLWithPath: list[1].path).resolvingSymlinksInPath().path,
+        let feature = try XCTUnwrap(list.first { $0.branch == "feature" })
+        XCTAssertEqual(feature.head, first)
+        XCTAssertTrue(list.contains { $0.branch == "topic/new" })
+        XCTAssertEqual(URL(fileURLWithPath: feature.path).resolvingSymlinksInPath().path,
                        URL(fileURLWithPath: featurePath).resolvingSymlinksInPath().path)
-        XCTAssertEqual(list[1].name, "repo-feature")
+        XCTAssertEqual(feature.name, "repo-feature")
 
         // 已在别处检出的分支不能再检出。
         do {

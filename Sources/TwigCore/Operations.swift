@@ -375,7 +375,7 @@ public enum GitCommand {
 
     public static func reset(_ mode: ResetMode, to revision: String) -> [String] { ["reset", "--" + mode.rawValue, revision] }
 
-    /// mainline：合并提交以第几个父提交为主线（Fork 的 Parent to skip），普通提交为 nil。
+    /// mainline：合并提交以第几个父提交为主线（相对于该父提交计算补丁），普通提交为 nil。
     /// appendOrigin：Append origin to commit message（-x）。
     public static func cherryPick(_ sha: String, mainline: Int?, commit: Bool, appendOrigin: Bool) -> [String] {
         ["cherry-pick"] + (mainline.map { ["-m", String($0)] } ?? []) + (commit ? [] : ["--no-commit"])
@@ -466,7 +466,7 @@ public enum GitCommand {
     }
 
     public static func diffFile(base: String, paths: [String]) -> [String] {
-        ["diff", "-M", "--no-ext-diff", base, "--"] + paths
+        ["--literal-pathspecs", "diff", "-M", "--no-ext-diff", base, "--"] + paths
     }
 }
 
