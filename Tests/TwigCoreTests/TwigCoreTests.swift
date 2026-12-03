@@ -74,6 +74,32 @@ final class TwigCoreTests: XCTestCase {
         XCTAssertEqual(file.resolved([0: [.ours, .theirs]]), "a\nmine\ntheirs\nb\n")
     }
 
+    func testConflictMarkerBoundaries() {
+        let text = "before\n<<<<<<< HEAD\n======= ordinary text\n=======\nother\n>>>>>>> topic\nafter"
+        XCTAssertEqual(ConflictFile.parse(text).resolved([0: [.ours]]), "before\n======= ordinary text\nafter")
+        let broken = text + "\n<<<<<<< HEAD\nx\n||||||| base\noriginal"
+        let parsed = ConflictFile.parse(broken)
+        XCTAssertTrue(parsed.hasMalformedMarkers)
+        XCTAssertNil(parsed.resolved([0: [.ours]]))
+        let empty = ConflictFile.parse("<<<<<<< HEAD\n=======\nadded\n>>>>>>> topic\n")
+        XCTAssertEqual(empty.resolved([0: [.ours]]), "")
+    }
+
+    func testLiteralStatusPathsAndNestedCollapse() {
+        let original = "\nold\n", renamed = "\nnew\n"
+        let files = NameStatusParser.parse(Data(("R100\0" + original + "\0" + renamed + "\0").utf8))
+        XCTAssertEqual(files.first?.oldPath, original)
+        XCTAssertEqual(files.first?.path, renamed)
+        let status = StatusParser.parse(Data("MM a/b/f\0 M a/g\0UU a/b/c/k\0?? root\0".utf8))
+        let expanded = FileTree.rows(for: status.unstaged)
+        for folders: Set<String> in [[], ["a"], ["a/b"], ["a", "a/b/c"], ["a/b", "unknown"]] {
+            XCTAssertEqual(FileTree.visibleRows(expanded, collapsed: folders), FileTree.rows(for: status.unstaged, collapsed: folders))
+        }
+        let ids: Set<String> = ["S:a/b/f", "U:root", "U:a/b/f"]
+        XCTAssertEqual(status.firstSelected(ids)?.id, "U:a/b/f")
+        XCTAssertEqual(status.selected(ids, staged: true).map(\.id), ["S:a/b/f"])
+    }
+
     func testMergeMessageAndConflictStatus() {
         XCTAssertEqual(MergeMessage.source(from: "Merge branch 'feature/x' into master\n\n# Conflicts:"), "feature/x")
         XCTAssertEqual(MergeMessage.source(from: "Merge remote-tracking branch 'origin/dev'"), "origin/dev")

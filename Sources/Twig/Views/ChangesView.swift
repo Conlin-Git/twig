@@ -22,7 +22,7 @@ struct ChangesView: View {
                     ConflictView(repo: repo, file: file).id(file.id)
                 } else {
                     DiffView(lines: repo.changeDiff,
-                             placeholder: repo.status.all.isEmpty ? "No local changes" : "Select a file to view changes")
+                             placeholder: repo.status.isEmpty ? "No local changes" : "Select a file to view changes")
                         .id(repo.selectedChange?.id)
                 }
                 Divider()
@@ -39,102 +39,23 @@ struct FileListPane: View {
 
     private var files: [FileChange] { staged ? repo.status.staged : repo.status.unstaged }
 
-    private var selection: Binding<Set<String>> {
-        Binding(
-            get: { repo.selectedChangeIDs.filter { $0.hasPrefix(staged ? "S:" : "U:") } },
-            set: { newValue in repo.selectedChangeIDs = Set(newValue.filter { !$0.hasPrefix("D:") }) }
-        )
-    }
-
-    private var selectedFiles: [FileChange] { files.filter { repo.selectedChangeIDs.contains($0.id) } }
+    private var selectedFiles: [FileChange] { repo.status.selected(repo.selectedChangeIDs, staged: staged) }
 
     var body: some View {
         VStack(spacing: 0) {
             PaneHeader(title: staged ? "Staged" : "Unstaged") {
                 Button(staged ? "Unstage" : "Stage") {
-                    let targets = selectedFiles.isEmpty ? files : selectedFiles
-                    Task { staged ? await repo.unstage(targets) : await repo.stage(targets) }
+                    let selected = selectedFiles
+                    Task {
+                        if selected.isEmpty { staged ? await repo.unstageAll() : await repo.stageAll() }
+                        else { staged ? await repo.unstage(selected) : await repo.stage(selected) }
+                    }
                 }
                 .disabled(files.isEmpty || repo.isBusy)
             }
             Divider()
-            List(selection: selection) {
-                ForEach(staged ? repo.stagedRows : repo.unstagedRows) { row in
-                    FileTreeRowView(row: row, collapsed: isCollapsed(row)) { toggle(row) }
-                        .tag(row.id)
-                        .listRowSeparator(.hidden)
-                }
-            }
-            // Fork 的文件列表选中项是内缩的圆角块。
-            .listStyle(.inset)
-            .scrollContentBackground(.hidden)
-            .contextMenu(forSelectionType: String.self) { ids in
-                let targets = files.filter { ids.contains($0.id) }
-                if !targets.isEmpty { FileMenu(repo: repo, files: targets, staged: staged, run: run) }
-            } primaryAction: { ids in
-                run(files.filter { ids.contains($0.id) })
-            }
+            ChangeFileTable(repo: repo, staged: staged)
         }
-    }
-
-    private func run(_ targets: [FileChange]) {
-        Task { staged ? await repo.unstage(targets) : await repo.stage(targets) }
-    }
-
-    private var prefix: String { staged ? "S|" : "U|" }
-    private func isCollapsed(_ row: FileTreeRow) -> Bool {
-        if case .folder(let path) = row.kind { return repo.collapsedFolders.contains(prefix + path) }
-        return false
-    }
-
-    private func toggle(_ row: FileTreeRow) {
-        guard case .folder(let path) = row.kind else { return }
-        let key = prefix + path
-        if repo.collapsedFolders.contains(key) { repo.collapsedFolders.remove(key) } else { repo.collapsedFolders.insert(key) }
-    }
-}
-
-/// Fork 的本地改动文件右键菜单（Unstaged / Staged）。
-private struct FileMenu: View {
-    @ObservedObject var repo: RepositoryModel
-    let files: [FileChange]
-    let staged: Bool
-    let run: ([FileChange]) -> Void
-
-    var body: some View {
-        let busy = repo.isBusy
-        Button("Open") { repo.open(files) }
-        Button("Show in Finder") {
-            NSWorkspace.shared.activateFileViewerSelecting(files.map { repo.directory.appendingPathComponent($0.path) })
-        }
-        Divider()
-        if staged {
-            Button("Unstage") { run(files) }.disabled(busy)
-            Button("Unstage All") { Task { await repo.unstageAll() } }.disabled(busy)
-        } else {
-            Button("Stage") { run(files) }.disabled(busy)
-            Button("Discard Changes…") { Task { await repo.discard(files) } }
-                .disabled(busy || files.contains { $0.kind == .conflicted })
-            Button("Stage All") { Task { await repo.stageAll() } }.disabled(busy)
-            Divider()
-            if let file = files.first {
-                Menu("Ignore") {
-                    Button("Ignore \(file.fileName)") { Task { await repo.ignore(IgnoreRule.file(file.path)) } }
-                    if let pattern = IgnoreRule.fileExtension(file.path) {
-                        Button("Ignore All .\((file.path as NSString).pathExtension) Files…") { repo.sheet = .ignore(pattern) }
-                    }
-                    Divider()
-                    Button("Custom Pattern…") { repo.sheet = .ignore(IgnoreRule.file(file.path)) }
-                }
-                .disabled(busy || files.count != 1)
-            }
-        }
-        Divider()
-        Button("Stash \(files.count) File\(files.count == 1 ? "" : "s")…") { repo.sheet = .saveStash(files) }
-            .disabled(busy || repo.isMerging || files.contains { $0.kind == .conflicted })
-        Button("Save as Patch…") { repo.savePatch(files) }.disabled(busy || files.contains { $0.kind == .conflicted })
-        Divider()
-        Button("Copy Path") { repo.copyPaths(files) }
     }
 }
 

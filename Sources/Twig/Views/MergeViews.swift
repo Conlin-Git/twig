@@ -128,7 +128,7 @@ struct ConflictView: View {
             ZStack(alignment: .top) {
                 connector
                 HStack(alignment: .center, spacing: 0) {
-                    card(branch: state?.source ?? "Theirs", change: file.conflictChange(ours: false), commit: state?.theirs, selected: useTheirs)
+                    card(branch: state?.theirsLabel ?? "Theirs", change: file.conflictChange(ours: false), commit: state?.theirs, selected: useTheirs)
                     Toggle("", isOn: $useTheirs).labelsHidden().padding(.leading, 12)
                     Spacer(minLength: 60)
                     Toggle("", isOn: $useOurs).labelsHidden().padding(.trailing, 12)
@@ -147,7 +147,7 @@ struct ConflictView: View {
                     Button("Merge in External Tool") { Task { await repo.openExternalMergeTool(file) } }
                         .disabled(repo.isBusy)
                 } else if useTheirs || useOurs {
-                    Button("Choose '\(useTheirs ? state?.source ?? "Theirs" : state?.target ?? repo.headBranch ?? "HEAD")'") {
+                    Button("Choose '\(useTheirs ? state?.theirsLabel ?? "Theirs" : state?.target ?? repo.headBranch ?? "HEAD")'") {
                         Task { await repo.resolve(file, using: useTheirs ? .theirs : .ours) }
                     }
                     .disabled(repo.isBusy)
@@ -216,14 +216,17 @@ struct MergeToolSheet: View {
     @ObservedObject var repo: RepositoryModel
     let file: FileChange
     @Environment(\.dismiss) private var dismiss
-    @State private var conflict: ConflictFile?
+    @State private var document: ConflictDocument?
+    @State private var ours: [Line] = []
+    @State private var theirs: [Line] = []
+    @State private var preview: [Line] = []
+    private var conflict: ConflictFile? { document?.file }
     @State private var choices: [Int: [ConflictSide]] = [:]
     @State private var current = 0
     @State private var loadError: String?
 
     private var total: Int { conflict?.conflictCount ?? 0 }
-    private var resolvedCount: Int { choices.values.filter { !$0.isEmpty }.count }
-    private var result: String? { conflict?.resolved(choices) }
+    private var resolvedCount: Int { choices.count }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -238,28 +241,23 @@ struct MergeToolSheet: View {
 
             if let conflict {
                 HStack(spacing: 8) {
-                    sideHeader(.theirs, title: repo.mergeState?.source ?? "Theirs", commit: repo.mergeState?.theirs)
+                    sideHeader(.theirs, title: repo.mergeState?.theirsLabel ?? "Theirs", commit: repo.mergeState?.theirs)
                     sideHeader(.ours, title: repo.mergeState?.target ?? repo.headBranch ?? "HEAD", commit: repo.mergeState?.ours)
                     navigator
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 Divider()
-                ScrollViewReader { proxy in
+                MergePanesHost {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            pane(conflict, side: .theirs)
+                            navigablePane("theirs") { pane(theirs, side: .theirs) }
                             Divider()
-                            pane(conflict, side: .ours)
+                            navigablePane("ours") { pane(ours, side: .ours) }
                         }
                         Divider()
-                        resultPane(conflict)
+                        navigablePane("result") { resultPane(conflict) }
                             .frame(height: 220)
-                    }
-                    .onChange(of: current) { _, index in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            for side in ["theirs", "ours", "result"] { proxy.scrollTo("\(side)-\(index)", anchor: .center) }
-                        }
                     }
                 }
             } else {
@@ -276,12 +274,13 @@ struct MergeToolSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Resolve") {
-                    guard let result else { return }
+                    guard let document else { return }
+                    let selected = choices
                     dismiss()
-                    Task { await repo.resolve(file, content: result) }
+                    Task { await repo.resolve(file, document: document, choices: selected) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(result == nil || total == 0)
+                .disabled(resolvedCount != total || total == 0)
             }
             .padding(12)
         }
@@ -290,14 +289,18 @@ struct MergeToolSheet: View {
     }
 
     private func load() async {
-        let url = repo.directory.appendingPathComponent(file.path)
-        let parsed = await Task.detached(priority: .userInitiated) { () -> ConflictFile? in
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-            return ConflictFile.parse(text)
-        }.value
-        guard let parsed else { loadError = "This file can't be merged here (not UTF-8 text)."; return }
-        guard parsed.conflictCount > 0 else { loadError = "No conflict markers found in this file."; return }
-        conflict = parsed
+        do {
+            let loaded = try await ConflictDocument.load(path: file.path, in: repo.directory)
+            let sides = await Task.detached(priority: .userInitiated) {
+                (Self.lines(loaded.file, side: .ours), Self.lines(loaded.file, side: .theirs))
+            }.value
+            guard !Task.isCancelled else { return }
+            ours = sides.0
+            theirs = sides.1
+            document = loaded
+        } catch {
+            loadError = error.localizedDescription
+        }
     }
 
     // MARK: - 头部
@@ -306,7 +309,9 @@ struct MergeToolSheet: View {
         let all = total > 0 && (0..<total).allSatisfy { choices[$0]?.contains(side) == true }
         return HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { all }, set: { take in
-                for index in 0..<total { setSide(side, index, take) }
+                var updated = choices
+                for index in 0..<total { Self.setSide(side, index, take, in: &updated) }
+                choices = updated
             }))
             .labelsHidden()
             VStack(alignment: .leading, spacing: 2) {
@@ -349,7 +354,7 @@ struct MergeToolSheet: View {
 
     // MARK: - 两侧与结果
 
-    private struct Line: Identifiable {
+    private struct Line: Identifiable, Sendable {
         let id: Int
         let text: String
         let conflict: Int?
@@ -374,7 +379,7 @@ struct MergeToolSheet: View {
     }
 
     /// 某一侧的完整文本：公共行 + 该侧的冲突块行。
-    private func lines(_ file: ConflictFile, side: ConflictSide) -> [Line] {
+    nonisolated private static func lines(_ file: ConflictFile, side: ConflictSide) -> [Line] {
         var output: [Line] = []
         var index = 0, number = 0
         for segment in file.segments {
@@ -395,9 +400,17 @@ struct MergeToolSheet: View {
         return output
     }
 
-    private func pane(_ file: ConflictFile, side: ConflictSide) -> some View {
+    private func navigablePane<Content: View>(_ name: String, @ViewBuilder content: @escaping () -> Content) -> some View {
+        ScrollViewReader { proxy in
+            content()
+                .onChange(of: current) { _, index in
+                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("\(name)-\(index)", anchor: .center) }
+                }
+        }
+    }
+
+    private func pane(_ all: [Line], side: ConflictSide) -> some View {
         let tint = side == .theirs ? Color(red: 0.45, green: 0.42, blue: 0.75) : Color(red: 0.25, green: 0.52, blue: 0.62)
-        let all = lines(file, side: side)
         return GeometryReader { geometry in
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -421,10 +434,11 @@ struct MergeToolSheet: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func resultPane(_ file: ConflictFile) -> some View {
+    nonisolated private static func buildPreview(_ file: ConflictFile, choices: [Int: [ConflictSide]]) async -> [Line] {
         var output: [Line] = []
         var index = 0, number = 0
         for segment in file.segments {
+            if Task.isCancelled { return [] }
             switch segment {
             case .common(let lines):
                 for line in lines { number += 1; output.append(Line(id: output.count, text: line, conflict: nil, anchor: nil, number: number)) }
@@ -445,10 +459,14 @@ struct MergeToolSheet: View {
                 index += 1
             }
         }
-        return GeometryReader { geometry in
+        return output
+    }
+
+    private func resultPane(_ file: ConflictFile) -> some View {
+        GeometryReader { geometry in
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(output) { line in
+                    ForEach(preview) { line in
                         row(line, background: line.conflict == nil ? Color.clear : Palette.removed.opacity(0.75), width: geometry.size.width)
                             .id(line.anchor ?? "result-line-\(line.id)")
                     }
@@ -458,17 +476,38 @@ struct MergeToolSheet: View {
         }
         .frame(maxWidth: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
+        .task(id: choices) { [choices] in
+            let lines = await Self.buildPreview(file, choices: choices)
+            if !Task.isCancelled { preview = lines }
+        }
     }
 
     private func toggle(_ side: ConflictSide, _ index: Int) {
-        setSide(side, index, !(choices[index]?.contains(side) ?? false))
+        let take = !(choices[index]?.contains(side) ?? false)
+        Self.setSide(side, index, take, in: &choices)
         current = index
     }
 
-    private func setSide(_ side: ConflictSide, _ index: Int, _ take: Bool) {
+    private static func setSide(_ side: ConflictSide, _ index: Int, _ take: Bool, in choices: inout [Int: [ConflictSide]]) {
         var sides = choices[index] ?? []
         sides.removeAll { $0 == side }
         if take { sides.append(side) }
-        choices[index] = sides
+        choices[index] = sides.isEmpty ? nil : sides
+    }
+}
+
+/// 三个滚动区域使用弹窗分配的尺寸。独立承载可避免 sheet 在收集工具栏信息时
+/// 回到延迟列表测量行，再次触发弹窗布局。
+private struct MergePanesHost<Content: View>: NSViewRepresentable {
+    @ViewBuilder var content: Content
+
+    func makeNSView(context: Context) -> NSHostingView<Content> {
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: NSHostingView<Content>, context: Context) {
+        host.rootView = content
     }
 }

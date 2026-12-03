@@ -37,6 +37,8 @@ public struct FileChange: Identifiable, Hashable, Sendable {
     /// 冲突中某一方对文件做了什么：modified / added / deleted。
     public func conflictChange(ours: Bool) -> String {
         guard let code = conflictCode, code.count == 2 else { return "modified" }
+        // AU / UA 在一侧没有 index stage，选择该侧的结果也是删除。
+        if (ours && code == "UA") || (!ours && code == "AU") { return "deleted" }
         switch ours ? code.first! : code.last! {
         case "A": return "added"
         case "D": return "deleted"
@@ -50,15 +52,55 @@ public struct FileChange: Identifiable, Hashable, Sendable {
 }
 
 public struct WorkingStatus: Equatable, Sendable {
-    public var staged: [FileChange] = []
-    public var unstaged: [FileChange] = []
+    public var staged: [FileChange] { didSet { indexFiles() } }
+    public var unstaged: [FileChange] { didSet { indexFiles() } }
+    private var positions: [String: Int] = [:]
+    public private(set) var changedPathCount = 0
+    public private(set) var conflicts: [FileChange] = []
 
     public init(staged: [FileChange] = [], unstaged: [FileChange] = []) {
         self.staged = staged
         self.unstaged = unstaged
+        indexFiles()
     }
 
-    public var changedPathCount: Int { Set(staged.map(\.path) + unstaged.map(\.path)).count }
+    private mutating func indexFiles() {
+        var paths = Set<String>()
+        positions.removeAll(keepingCapacity: true)
+        positions.reserveCapacity(unstaged.count + staged.count)
+        for (i, file) in unstaged.enumerated() {
+            positions[file.id] = i
+            paths.insert(file.path)
+        }
+        for (i, file) in staged.enumerated() {
+            positions[file.id] = unstaged.count + i
+            paths.insert(file.path)
+        }
+        changedPathCount = paths.count
+        conflicts = unstaged.filter { $0.kind == .conflicted }
+    }
+
+    private func file(at position: Int) -> FileChange {
+        position < unstaged.count ? unstaged[position] : staged[position - unstaged.count]
+    }
+
+    public func firstSelected(_ ids: Set<String>) -> FileChange? {
+        ids.lazy.compactMap { positions[$0] }.min().map(file(at:))
+    }
+
+    public func contains(id: String) -> Bool { positions[id] != nil }
+
+    public func selected(_ ids: Set<String>, staged: Bool) -> [FileChange] {
+        let files = staged ? self.staged : unstaged
+        if ids.count > files.count / 2 { return files.filter { ids.contains($0.id) } }
+        return ids.compactMap { positions[$0] }.sorted().map(file(at:)).filter { $0.staged == staged }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.staged == rhs.staged && lhs.unstaged == rhs.unstaged
+    }
+
+    public var isEmpty: Bool { staged.isEmpty && unstaged.isEmpty }
     public var all: [FileChange] { unstaged + staged }
 }
 

@@ -25,16 +25,15 @@ extension RepositoryModel {
         return Target(revision: headSHA, label: headBranch ?? String(headSHA.prefix(7)), sha: headSHA)
     }
 
-    /// 分支和标签用短名传给 git（合并说明里显示 “Merge branch 'x'” / “Merge tag 'v1'”，与之前一致）。
-    func target(_ ref: BranchRef) -> Target { Target(revision: ref.name, label: ref.name, sha: ref.sha) }
-    func target(_ tag: TagRef) -> Target { Target(revision: tag.name, label: tag.name, sha: tag.sha) }
+    /// 用完整引用区分同名分支、远程分支和标签。
+    func target(_ ref: BranchRef) -> Target { Target(revision: ref.fullName, label: ref.name, sha: ref.sha) }
+    func target(_ tag: TagRef) -> Target { Target(revision: "refs/tags/" + tag.name, label: tag.name, sha: tag.sha) }
     func target(_ commit: Commit) -> Target { Target(revision: commit.sha, label: commit.shortSHA, sha: commit.sha) }
 
     /// 冲突、变基 edit 等需要用户处理时切到 Local Changes 并选中第一个冲突文件；
     /// 这时 git 的非零退出是预期中的，不弹错误窗口（与 Fork 一致，用提示条代替）。
     func showConflictsIfAny() {
         guard isMerging || !conflictedFiles.isEmpty else { return }
-        if failure != nil, isMerging { failure = nil }
         section = .changes
         if let first = conflictedFiles.first { selectedChangeIDs = [first.id] }
     }
@@ -188,14 +187,14 @@ extension RepositoryModel {
     // MARK: - 合并 / 变基
 
     func rebase(onto target: Target, updateRefs: Bool, autostash: Bool) async {
-        await perform("Rebasing onto \(target.label)…") {
+        await perform("Rebasing onto \(target.label)…", mayConflict: true) {
             try await Git.run(GitCommand.rebase(onto: target.revision, updateRefs: updateRefs, autostash: autostash), in: directory)
         }
         showConflictsIfAny()
     }
 
     func interactiveRebase(_ items: [RebaseItem], base: Target, updateRefs: Bool) async {
-        await perform("Rebasing…") {
+        await perform("Rebasing…", mayConflict: true) {
             try await InteractiveRebase.run(items, base: base.revision, updateRefs: updateRefs, in: directory)
         }
         showConflictsIfAny()
@@ -203,7 +202,8 @@ extension RepositoryModel {
 
     func continueOperation() async {
         guard let kind = mergeState?.kind, let arguments = GitCommand.continueOperation(kind) else { return }
-        await perform("Continuing \(kind.title.lowercased())…") {
+        await perform("Continuing \(kind.title.lowercased())…", mayConflict: true) {
+            try verifyDisplayedOperation()
             try await Git.run(arguments, in: directory)
         }
         if mergeState == nil { commitSubject = ""; commitDescription = "" }
@@ -212,7 +212,8 @@ extension RepositoryModel {
 
     func skipOperation() async {
         guard let kind = mergeState?.kind, let arguments = GitCommand.skipOperation(kind) else { return }
-        await perform("Skipping…") {
+        await perform("Skipping…", mayConflict: true) {
+            try verifyDisplayedOperation()
             try await Git.run(arguments, in: directory)
         }
         if mergeState == nil { commitSubject = ""; commitDescription = "" }
@@ -223,11 +224,11 @@ extension RepositoryModel {
         guard let kind = mergeState?.kind else { return }
         guard confirm("Do you want to abort the \(kind.title.lowercased())?", "All uncommitted changes will be lost.",
                       "Abort \(kind.title.lowercased())", destructive: true) else { return }
-        await perform("Aborting \(kind.title.lowercased())…") {
+        let aborted = await perform("Aborting \(kind.title.lowercased())…") {
+            try verifyDisplayedOperation()
             try await Git.run(GitCommand.abortOperation(kind), in: directory)
         }
-        commitSubject = ""
-        commitDescription = ""
+        if aborted { commitSubject = ""; commitDescription = "" }
     }
 
     // MARK: - 提交
@@ -250,7 +251,7 @@ extension RepositoryModel {
     }
 
     func cherryPick(_ commit: Commit, mainline: Int?, commitChanges: Bool, appendOrigin: Bool) async {
-        await perform("Cherry-picking \(commit.shortSHA)…") {
+        await perform("Cherry-picking \(commit.shortSHA)…", mayConflict: true) {
             try await Git.run(GitCommand.cherryPick(commit.sha, mainline: mainline, commit: commitChanges, appendOrigin: appendOrigin),
                               in: directory)
         }
@@ -259,7 +260,7 @@ extension RepositoryModel {
     }
 
     func revert(_ commit: Commit, mainline: Int?, commitChanges: Bool) async {
-        await perform("Reverting \(commit.shortSHA)…") {
+        await perform("Reverting \(commit.shortSHA)…", mayConflict: true) {
             try await Git.run(GitCommand.revert(commit.sha, mainline: mainline, commit: commitChanges), in: directory)
         }
         if !commitChanges { section = .changes }
@@ -327,7 +328,7 @@ extension RepositoryModel {
     }
 
     func applyStash(_ stash: StashEntry, deleteAfterApplying: Bool) async {
-        await perform("Applying stash…") {
+        await perform("Applying stash…", mayConflict: true) {
             try await Git.run(deleteAfterApplying ? GitCommand.stashPop(stash.ref) : GitCommand.stashApply(stash.ref),
                               in: directory)
         }
@@ -403,7 +404,7 @@ extension RepositoryModel {
         }
     }
 
-    func stageAll() async { await stage(status.unstaged) }
+    func stageAll() async { await stage(status.unstaged, allChanges: true) }
     func unstageAll() async { await unstage(status.staged) }
 
     /// 把规则追加到仓库根目录的 .gitignore。
@@ -435,11 +436,11 @@ extension RepositoryModel {
                 let staged = files.filter(\.staged).flatMap { [$0.oldPath, $0.path].compactMap { $0 } }
                 let unstaged = files.filter { !$0.staged && $0.kind != .untracked }.map(\.path)
                 if !staged.isEmpty {
-                    patch += try await Git.run(["diff", "--cached", "--binary", "--no-ext-diff", "-M", "--"] + staged, in: directory,
+                    patch += try await Git.run(["--literal-pathspecs", "diff", "--cached", "--binary", "--no-ext-diff", "-M", "--"] + staged, in: directory,
                                                readOnly: true).data
                 }
                 if !unstaged.isEmpty {
-                    patch += try await Git.run(["diff", "--binary", "--no-ext-diff", "--"] + unstaged, in: directory, readOnly: true).data
+                    patch += try await Git.run(["--literal-pathspecs", "diff", "--binary", "--no-ext-diff", "--"] + unstaged, in: directory, readOnly: true).data
                 }
                 for file in files where file.kind == .untracked {
                     patch += try await Git.run(["diff", "--binary", "--no-ext-diff", "--no-index", "--", "/dev/null", file.path],
@@ -454,7 +455,7 @@ extension RepositoryModel {
 
     func compareFiles(_ commit: Commit) async -> [FileChange] {
         guard let output = try? await Git.run(GitCommand.diffNameStatus(base: commit.sha), in: directory, readOnly: true) else { return [] }
-        return NameStatusParser.parse(output.data)
+        return await Task.detached { NameStatusParser.parse(output.data) }.value
     }
 
     func compareDiff(_ commit: Commit, file: FileChange) async -> [DiffLine] {

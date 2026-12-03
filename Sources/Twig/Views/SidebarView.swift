@@ -194,7 +194,7 @@ struct SidebarView: View {
                     ForEach(repo.stashes) { StashRow(stash: $0).tag("stash:" + $0.sha) }
                 } label: {
                     groupTitle("Stashes").contextMenu {
-                        Button("Save Stash…") { repo.sheet = .saveStash([]) }.disabled(repo.status.all.isEmpty || repo.isBusy)
+                        Button("Save Stash…") { repo.sheet = .saveStash([]) }.disabled(repo.status.isEmpty || repo.isBusy)
                     }
                 }
             } else {
@@ -273,6 +273,7 @@ struct SidebarView: View {
     }
 
     private func select(_ id: String?) {
+        guard repo.sidebarSelection != id else { return }
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
         if let tag = tag(id) { repo.reveal(sha: tag.sha) }
@@ -446,6 +447,7 @@ private struct BranchNodeView: View {
             DisclosureGroup(isExpanded: Binding(
                 get: { repo.expandedNodes.contains(node.id) },
                 set: { expanded in
+                    guard expanded != repo.expandedNodes.contains(node.id) else { return }
                     if expanded { repo.expandedNodes.insert(node.id) } else { repo.expandedNodes.remove(node.id) }
                 }
             )) {

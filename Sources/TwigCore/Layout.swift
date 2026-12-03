@@ -132,7 +132,7 @@ public struct FileTreeRow: Identifiable, Hashable, Sendable {
 public enum FileTree {
     private final class Node {
         var folders: [String: Node] = [:]
-        var files: [FileChange] = []
+        var files: [(name: String, file: FileChange)] = []
     }
 
     /// 按目录展开为带缩进的行；`collapsed` 内的目录不展开子项。
@@ -150,7 +150,7 @@ public enum FileTree {
                     node = next
                 }
             }
-            node.files.append(file)
+            node.files.append((components.last ?? file.fileName, file))
         }
         var rows: [FileTreeRow] = []
         func walk(_ node: Node, prefix: String, depth: Int) {
@@ -159,12 +159,24 @@ public enum FileTree {
                 rows.append(FileTreeRow(id: "D:" + path, depth: depth, name: name, kind: .folder(path)))
                 if !collapsed.contains(path) { walk(node.folders[name]!, prefix: path, depth: depth + 1) }
             }
-            for file in node.files.sorted(by: { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }) {
-                rows.append(FileTreeRow(id: file.id, depth: depth, name: file.fileName, kind: .file(file)))
+            for entry in node.files.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+                rows.append(FileTreeRow(id: entry.file.id, depth: depth, name: entry.name, kind: .file(entry.file)))
             }
         }
         walk(root, prefix: "", depth: 0)
         return rows
+    }
+
+    /// 已排好序的完整树只需按深度跳过折叠目录的子行。
+    public static func visibleRows(_ rows: [FileTreeRow], collapsed: Set<String>) -> [FileTreeRow] {
+        guard !collapsed.isEmpty else { return rows }
+        var hiddenBelow: Int?
+        return rows.filter { row in
+            if let depth = hiddenBelow, row.depth > depth { return false }
+            hiddenBelow = nil
+            if case .folder(let path) = row.kind, collapsed.contains(path) { hiddenBelow = row.depth }
+            return true
+        }
     }
 }
 

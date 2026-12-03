@@ -7,6 +7,6 @@ let package = Package(
     targets: [
         .target(name: "TwigCore", path: "Sources/TwigCore"),
         .executableTarget(name: "Twig", dependencies: ["TwigCore"], path: "Sources/Twig"),
-        .testTarget(name: "TwigCoreTests", dependencies: ["TwigCore"], path: "Tests/TwigCoreTests"),
+        .testTarget(name: "TwigCoreTests", dependencies: ["TwigCore", "Twig"], path: "Tests/TwigCoreTests"),
     ]
 )
