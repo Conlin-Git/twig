@@ -21,7 +21,7 @@ struct ChangesView: View {
                 if let file = repo.selectedChange, file.kind == .conflicted {
                     ConflictView(repo: repo, file: file).id(file.id)
                 } else {
-                    DiffView(lines: repo.changeDiff,
+                    DiffView(lines: repo.changeDiff, source: repo.changeDiffSource,
                              placeholder: repo.status.isEmpty ? "No local changes" : "Select a file to view changes")
                         .id(repo.selectedChange?.id)
                 }

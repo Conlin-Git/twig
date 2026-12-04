@@ -47,6 +47,7 @@ public struct OpenRequest: Equatable, Sendable {
 public struct RepositoryInfo: Hashable, Sendable {
     public let root: URL
     public let gitDirectory: URL
+    public let commonDirectory: URL
     /// 工作树目录名。
     public let name: String
     /// 标签标题：普通仓库为目录名，git worktree 为 “主仓库: 工作树”。
@@ -67,6 +68,7 @@ public struct RepositoryInfo: Hashable, Sendable {
     public init(root: URL, gitDirectory: URL, commonDirectory: URL) {
         self.root = root
         self.gitDirectory = gitDirectory
+        self.commonDirectory = commonDirectory
         name = root.lastPathComponent
         if gitDirectory.standardizedFileURL.path != commonDirectory.standardizedFileURL.path {
             var main = commonDirectory.lastPathComponent == ".git"

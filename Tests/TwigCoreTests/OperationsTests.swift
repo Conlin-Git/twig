@@ -588,7 +588,8 @@ final class OperationsTests: XCTestCase {
         try await commit("4.txt", "4\n", "four", repo)
         try await commit("5.txt", "5\n", "five", repo)
 
-        var items = try await InteractiveRebase.load(base: base, in: repo)
+        let plan = try await InteractiveRebase.load(base: base, in: repo)
+        var items = plan.items
         XCTAssertEqual(items.map(\.subject), ["one", "two", "three", "four", "five"])
 
         // 校验：第一条不能 squash，reword 不能为空。
@@ -611,7 +612,7 @@ final class OperationsTests: XCTestCase {
         items[4].action = .squash
         XCTAssertNil(InteractiveRebase.validate(items))
 
-        try await InteractiveRebase.run(items, base: base, updateRefs: false, in: repo)
+        try await InteractiveRebase.run(items, plan: plan, updateRefs: false, in: repo)
         XCTAssertNil(OperationState.detect(gitDirectory: repo.appendingPathComponent(".git")))
         // 结果：base、one（reword 并吸收 two）、five（吸收 four）。
         let reworded = try await git(["log", "--format=%B", "-1", "HEAD~1"], repo)
@@ -628,13 +629,71 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(lastFiles, "4.txt\n5.txt")
 
         // edit 停下：处于 rebase 状态，Continue 后完成。
-        var again = try await InteractiveRebase.load(base: base, in: repo)
+        let nextPlan = try await InteractiveRebase.load(base: base, in: repo)
+        var again = nextPlan.items
         again[0].action = .edit
-        try? await InteractiveRebase.run(again, base: base, updateRefs: false, in: repo)
+        try? await InteractiveRebase.run(again, plan: nextPlan, updateRefs: false, in: repo)
         let gitDir = repo.appendingPathComponent(".git")
         XCTAssertEqual(OperationState.detect(gitDirectory: gitDir)?.kind, .rebase)
         try await git(GitCommand.continueOperation(.rebase)!, repo)
         XCTAssertNil(OperationState.detect(gitDirectory: gitDir))
+    }
+
+    func testInteractiveRebaseRejectsStalePlan() async throws {
+        let repo = try await makeRepo()
+        try await commit("a", "0", "base", repo)
+        try await git(["tag", "base"], repo)
+        try await commit("a", "1", "first", repo)
+        try await commit("a", "2", "second", repo)
+        func mustReject(_ plan: InteractiveRebase.Plan, _ items: [RebaseItem]) async throws {
+            let head = try await git(["rev-parse", "HEAD"], repo)
+            do {
+                try await InteractiveRebase.run(items, plan: plan, updateRefs: true, in: repo)
+                XCTFail("Expected a stale or incomplete plan to be rejected")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Reopen Interactive Rebase"), error.localizedDescription)
+            }
+            let after = try await git(["rev-parse", "HEAD"], repo)
+            XCTAssertEqual(after, head)
+            XCTAssertNil(OperationState.detect(gitDirectory: repo.appendingPathComponent(".git")))
+        }
+
+        let original = try await InteractiveRebase.load(base: "base", in: repo)
+        try await commit("outside.txt", "external change", "outside", repo)
+        try await mustReject(original, original.items)
+        XCTAssertEqual(read("outside.txt", repo), "external change")
+
+        let current = try await InteractiveRebase.load(base: "base", in: repo)
+        try await mustReject(current, Array(current.items.dropLast()))
+        try await git(["switch", "-qc", "same-tip"], repo)
+        try await mustReject(current, current.items)
+        try await git(["switch", "-q", "main"], repo)
+        try await git(["tag", "-f", "base", "HEAD^"], repo)
+        try await mustReject(current, current.items)
+    }
+
+    func testInteractiveRebasePreservesDependentRefsAfterReordering() async throws {
+        let repo = try await makeRepo()
+        let base = try await commit("base", "0", "base", repo)
+        let first = try await commit("first", "1", "first", repo)
+        try await git(["branch", "dependent", first], repo)
+        try await git(["branch", "other-dependent", first], repo)
+        try await git(["branch", "held", first], repo)
+        let linked = try makeDirectory()
+        try await git(["worktree", "add", linked.path, "held"], repo)
+        try await commit("second", "2", "second", repo)
+        try await git(["config", "rebase.abbreviateCommands", "true"], repo)
+        let plan = try await InteractiveRebase.load(base: base, in: repo)
+        var items = Array(plan.items.reversed())
+        items[1].action = .reword
+        items[1].newMessage = "new first"
+        try await InteractiveRebase.run(items, plan: plan, updateRefs: true, in: repo)
+        let shas = try await git(["rev-parse", "HEAD", "dependent", "other-dependent", "held"], repo)
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(shas, [shas[0], shas[0], shas[0], first])
+        XCTAssertNotEqual(shas[0], first)
+        let history = try await subjects(repo, base + "..HEAD")
+        XCTAssertEqual(history, ["new first", "second"])
     }
 
     func testFormatPatchAndApply() async throws {
@@ -673,24 +732,72 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(stashes.map(\.title), ["rest", "only a"])
         XCTAssertEqual(stashes.map(\.index), [0, 1])
 
-        // Rename：store 新说明后删掉旧条目（旧条目下移一位）。
-        try await git(GitCommand.stashStore(stashes[1].sha, message: "renamed"), repo)
-        try await git(GitCommand.stashDrop("stash@{2}"), repo)
+        // 原地改名后，条目保留原 SHA 和顺序。
+        let shas = stashes.map(\.sha)
+        try await StashRename.run(stashes[1], message: "renamed", in: repo)
         stashes = StashParser.parse(try await git(["stash", "list", "--format=" + StashParser.format], repo))
-        XCTAssertEqual(stashes.map(\.message), ["renamed", "On main: rest"])
+        XCTAssertEqual(stashes.map(\.sha), shas)
+        XCTAssertEqual(stashes.map(\.message), ["On main: rest", "renamed"])
 
         // Apply（保留） / Apply + Delete stash after applying（pop）/ Delete。
-        try await git(GitCommand.stashApply("stash@{0}"), repo)
+        try await git(GitCommand.stashApply("stash@{1}"), repo)
         XCTAssertEqual(read("a.txt", repo), "2\n")
         let listed = try await git(["stash", "list", "--format=" + StashParser.format], repo)
         XCTAssertEqual(StashParser.parse(listed).count, 2)
         try await git(["checkout", "--", "a.txt"], repo)
-        try await git(GitCommand.stashPop("stash@{1}"), repo)
+        try await git(GitCommand.stashPop("stash@{0}"), repo)
         XCTAssertEqual(read("new.txt", repo), "new\n")
         XCTAssertEqual(read("b.txt", repo), "2\n")
         try await git(GitCommand.stashDrop("stash@{0}"), repo)
         let v44 = try await git(["stash", "list"], repo)
         XCTAssertEqual(v44, "")
+    }
+
+    func testRenameStashThroughLinkedWorktreeAndRejectChangedStack() async throws {
+        let repo = try await makeRepo()
+        try await commit("a", "base", "base", repo)
+        let linked = try makeDirectory()
+        try await git(["worktree", "add", "-b", "linked", linked.path], repo)
+        let log = repo.appendingPathComponent(".git/logs/refs/stash")
+        func entries() async throws -> [StashEntry] {
+            StashParser.parse(try await git(["stash", "list", "--format=" + StashParser.format], linked))
+        }
+        try write("one", "a", repo)
+        try await git(["stash", "push", "-m", "one"], repo)
+        let only = try await entries()[0]
+        try FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: log.path)
+        let previous = try String(contentsOf: log, encoding: .utf8)
+        try await StashRename.run(only, message: "first label", in: linked)
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8),
+                       previous.replacingOccurrences(of: "\tOn main: one\n", with: "\tfirst label\n"))
+        let attributes = try FileManager.default.attributesOfItem(atPath: log.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? NSNumber, 0o660)
+        let selected = try await entries()[0]
+        try write("two", "a", repo)
+        try await git(["stash", "push", "-m", "two"], repo)
+        let original = try Data(contentsOf: log)
+        do {
+            try await StashRename.run(selected, message: "stale", in: linked)
+            XCTFail("Renaming an entry whose index changed should fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("stash list changed")) }
+        XCTAssertEqual(try Data(contentsOf: log), original)
+        let top = try await entries()[0]
+        for path in [".git/refs/stash.lock", ".git/logs/refs/stash.lock"] {
+            let lock = repo.appendingPathComponent(path)
+            let marker = Data("other process".utf8)
+            try marker.write(to: lock)
+            do {
+                try await StashRename.run(top, message: "locked", in: linked)
+                XCTFail("Existing lock should prevent a rename")
+            } catch { }
+            XCTAssertEqual(try Data(contentsOf: lock), marker)
+            XCTAssertEqual(try Data(contentsOf: log), original)
+            try FileManager.default.removeItem(at: lock)
+        }
+        try await StashRename.run(top, message: "second label", in: linked)
+        let renamed = try await entries()
+        XCTAssertEqual(renamed.map(\.sha), [top.sha, only.sha])
+        XCTAssertEqual(renamed.map(\.message), ["second label", "first label"])
     }
 
     // MARK: - 本地改动
@@ -830,9 +937,27 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(IgnoreRule.file("#weird[1].txt"), "/\\#weird\\[1\\].txt")
         XCTAssertEqual(IgnoreRule.fileExtension("dir/a.txt"), "*.txt")
         XCTAssertNil(IgnoreRule.fileExtension("Makefile"))
-        XCTAssertEqual(IgnoreRule.append("*.log", to: "a\n"), "a\n*.log\n")
-        XCTAssertEqual(IgnoreRule.append("*.log", to: "a"), "a\n*.log\n")
-        XCTAssertEqual(IgnoreRule.append("a", to: "a\n"), "a\n")
+    }
+
+    func testAppendIgnorePreservesBytesAndReportsReadErrors() async throws {
+        let repo = try await makeRepo()
+        let url = repo.appendingPathComponent(".gitignore")
+        try IgnoreRule.append("/new", toFile: url)
+        XCTAssertEqual(try Data(contentsOf: url), Data("/new\n".utf8))
+        let old = Data([35, 32, 0xe9, 13, 10]) + Data("/dist/\r\n*.generated".utf8)
+        try old.write(to: url)
+        try IgnoreRule.append("/new", toFile: url)
+        try IgnoreRule.append("*.generated", toFile: url)
+        try IgnoreRule.append("/new", toFile: url)
+        XCTAssertEqual(try Data(contentsOf: url), old + Data("\r\n/new\r\n".utf8))
+        let ignored = try await git(["check-ignore", "dist/a", "a.generated", "new"], repo)
+        XCTAssertEqual(ignored, "dist/a\na.generated\nnew")
+        try FileManager.default.removeItem(at: url)
+        let target = repo.appendingPathComponent("other")
+        try old.write(to: target)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
+        XCTAssertThrowsError(try IgnoreRule.append("/new", toFile: url))
+        XCTAssertEqual(try Data(contentsOf: target), old)
     }
 
     func testIgnoreRuleMatchesGit() async throws {

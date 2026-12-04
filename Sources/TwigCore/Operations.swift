@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // 与 Fork 对齐的 git 操作。所有命令参数都在这里生成，界面层只负责收集选项，
@@ -154,9 +155,19 @@ public struct RebaseItem: Identifiable, Hashable, Sendable {
 }
 
 public enum InteractiveRebase {
+    public struct Plan: Sendable {
+        public let items: [RebaseItem]
+        let base: String
+        let baseSHA: String
+        let headSHA: String
+        let headRef: String
+    }
+
+    private static let changed = "The branch, base or commit list changed. Reopen Interactive Rebase and review the new plan."
+
     /// `git rev-list` 参数：与 git 自己生成 todo 时选取的提交一致（排除合并提交和上游已有的等价提交），旧的在前。
-    public static func revListArguments(base: String) -> [String] {
-        ["rev-list", "--reverse", "--topo-order", "--no-merges", "--right-only", "--cherry-pick", "\(base)...HEAD"]
+    public static func revListArguments(base: String, head: String = "HEAD") -> [String] {
+        ["rev-list", "--reverse", "--topo-order", "--no-merges", "--right-only", "--cherry-pick", "\(base)...\(head)"]
     }
 
     /// 检查动作组合是否合法（items 旧的在前），合法时返回 nil。
@@ -192,42 +203,101 @@ public enum InteractiveRebase {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// 读取 base 之后可变基的提交（旧的在前）。
-    public static func load(base: String, in directory: URL) async throws -> [RebaseItem] {
-        let list = try await Git.run(revListArguments(base: base), in: directory, readOnly: true).text
+    private static func revisions(base: String, in directory: URL) async throws -> (headRef: String, headSHA: String, baseSHA: String) {
+        let ref = try await Git.run(["symbolic-ref", "-q", "HEAD"], in: directory, readOnly: true, allowedStatus: [0, 1])
+        let output = try await Git.run(["rev-parse", "--revs-only", "--end-of-options", "HEAD", base + "^{commit}"],
+                                       in: directory, readOnly: true)
+        let shas = output.text.split(separator: "\n")
+        guard shas.count == 2 else { throw error(changed) }
+        return (ref.text.trimmingCharacters(in: .newlines), String(shas[0]), String(shas[1]))
+    }
+
+    /// 读取基点之后可变基的提交，以仓库快照固定分支、HEAD 与基点。
+    public static func load(base: String, in directory: URL) async throws -> Plan {
+        let (headRef, headSHA, baseSHA) = try await revisions(base: base, in: directory)
+        let list = try await Git.run(revListArguments(base: baseSHA, head: headSHA), in: directory, readOnly: true).text
         let shas = list.split(separator: "\n").map(String.init)
-        guard !shas.isEmpty else { return [] }
-        let log = try await Git.run(["show", "-s", "-z", "--format=%H%x1f%s%x1f%B"] + shas, in: directory, readOnly: true)
+        let log = shas.isEmpty ? Data() : try await Git.run(["show", "--stdin", "-s", "-z", "--format=%H%x1f%s%x1f%B"],
+                                                           in: directory, input: list + "\n", readOnly: true).data
         var byHash: [String: RebaseItem] = [:]
-        for record in log.data.split(separator: 0) {
+        for record in log.split(separator: 0) {
             let fields = String(decoding: record, as: UTF8.self).trimmingCharacters(in: .newlines).components(separatedBy: "\u{1f}")
             guard fields.count >= 3 else { continue }
             let message = fields[2...].joined(separator: "\u{1f}").trimmingCharacters(in: .whitespacesAndNewlines)
             byHash[fields[0]] = RebaseItem(sha: fields[0], subject: fields[1], message: message)
         }
-        return shas.compactMap { byHash[$0] }
+        let items = shas.compactMap { byHash[$0] }
+        guard items.count == shas.count else { throw error(changed) }
+        return Plan(items: items, base: base, baseSHA: baseSHA, headSHA: headSHA, headRef: headRef)
     }
 
-    /// 用生成的 todo 执行 `git rebase -i`：GIT_SEQUENCE_EDITOR 把 todo 复制到 git 给出的位置。
-    /// 冲突或 edit 停下时 git 以非零退出，调用方根据 OperationState 显示 Continue / Abort。
-    public static func run(_ items: [RebaseItem], base: String, updateRefs: Bool, in directory: URL) async throws {
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "Twig.InteractiveRebase", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    // Git 在 checkout 之前调用 sequence editor。此时再次核实 HEAD、分支和基点，
+    // 只接受 Git 实际生成的 pick 集合，并把 update-ref 跟随原提交移动到用户选择的位置。
+    private static let sequenceEditor = #"""
+    set -eu
+    changed() { echo "$TWIG_CHANGED" >&2; exit 1; }
+    test "$(git symbolic-ref -q HEAD || :)" = "$TWIG_HEAD_REF" || changed
+    test "$(git rev-parse --verify HEAD)" = "$TWIG_HEAD_SHA" || changed
+    test "$(git rev-parse --verify --end-of-options "$TWIG_BASE^{commit}")" = "$TWIG_BASE_SHA" || changed
+    /usr/bin/awk '
+        FILENAME == ARGV[1] {
+            if (NF == 0 || substr($1, 1, 1) == "#") next
+            if ($1 == "pick" && !($2 in expected)) { original = $2; expected[original] = 1; next }
+            if ($1 == "update-ref" && original != "") { refs[original] = refs[original] $0 "\n"; next }
+            exit 1
+        }
+        $1 != "exec" {
+            if (!($2 in expected)) exit 1
+            delete expected[$2]
+            if (last != "") printf "%s", refs[last]
+            last = $2
+        }
+        { print }
+        END {
+            for (sha in expected) exit 1
+            printf "%s", refs[last]
+        }
+    ' "$1" "$TWIG_PLAN" > "$TWIG_PLAN.checked" || changed
+    /bin/cp -R "$TWIG_MESSAGES" "$TWIG_REBASE_DIR/twig-messages"
+    /bin/cp "$TWIG_PLAN.checked" "$1"
+    """#
+
+    public static func run(_ items: [RebaseItem], plan: Plan, updateRefs: Bool, in directory: URL) async throws {
+        if let message = validate(items) { throw error(message) }
+        guard try await revisions(base: plan.base, in: directory) == (plan.headRef, plan.headSHA, plan.baseSHA) else {
+            throw error(changed)
+        }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("twig-rebase-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        // reword 的 exec 在 rebase 过程中执行；冲突停下后用户可能稍后才 Continue，所以说明文件放在 git 目录下保留到下次变基。
-        let gitDirectory = try await Git.run(["rev-parse", "--absolute-git-dir"], in: directory, readOnly: true).text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let messages = URL(fileURLWithPath: gitDirectory).appendingPathComponent("twig-rebase-messages")
-        try? FileManager.default.removeItem(at: messages)
+        let messages = folder.appendingPathComponent("messages")
         try FileManager.default.createDirectory(at: messages, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = try await Git.run(["rev-parse", "--path-format=absolute", "--git-path", "rebase-merge"],
+                                     in: directory, readOnly: true).text
+        let rebaseDirectory = URL(fileURLWithPath: String(path.dropLast()))
         for (index, item) in items.enumerated() where item.action == .reword {
             try (item.newMessage.trimmingCharacters(in: .whitespacesAndNewlines) + "\n")
                 .write(to: messages.appendingPathComponent("\(index).txt"), atomically: true, encoding: .utf8)
         }
         let todoFile = folder.appendingPathComponent("todo")
-        try todo(items) { messages.appendingPathComponent("\($0).txt").path }.write(to: todoFile, atomically: true, encoding: .utf8)
-        try await Git.run(GitCommand.interactiveRebase(base: base, updateRefs: updateRefs), in: directory,
-                          environment: ["GIT_SEQUENCE_EDITOR": "cp " + shellQuote(todoFile.path)])
+        let editorFile = folder.appendingPathComponent("editor")
+        let todoText = todo(items) { rebaseDirectory.appendingPathComponent("twig-messages/\($0).txt").path }
+        try todoText.write(to: todoFile, atomically: true, encoding: .utf8)
+        try sequenceEditor.write(to: editorFile, atomically: true, encoding: .utf8)
+        // 固定 todo 语法和完整 SHA。用户可在表格中自行安排 fixup、squash 和顺序。
+        let options = ["-c", "core.abbrev=\(plan.headSHA.count)", "-c", "core.commentChar=#",
+                       "-c", "rebase.abbreviateCommands=false", "-c", "rebase.instructionFormat=%s",
+                       "-c", "rebase.autoSquash=false", "-c", "rebase.rebaseMerges=false",
+                       "-c", "rebase.updateRefs=\(updateRefs)"]
+        try await Git.run(options + GitCommand.interactiveRebase(base: plan.baseSHA, updateRefs: updateRefs), in: directory,
+                          environment: ["GIT_SEQUENCE_EDITOR": "/bin/sh " + shellQuote(editorFile.path),
+                                        "TWIG_PLAN": todoFile.path, "TWIG_MESSAGES": messages.path,
+                                        "TWIG_REBASE_DIR": rebaseDirectory.path, "TWIG_CHANGED": changed,
+                                        "TWIG_HEAD_REF": plan.headRef, "TWIG_HEAD_SHA": plan.headSHA,
+                                        "TWIG_BASE": plan.base, "TWIG_BASE_SHA": plan.baseSHA])
     }
 
     public static func shellQuote(_ text: String) -> String {
@@ -294,6 +364,50 @@ public enum StashParser {
             return StashEntry(ref: fields[0], sha: fields[1], date: Date(timeIntervalSince1970: TimeInterval(fields[2]) ?? 0),
                               message: fields[3...].joined(separator: "\u{1f}"))
         }
+    }
+}
+
+/// Git 的 files 后端通过 ref 锁串行化 stash 的存取和 reflog 清理。
+/// 原地更新一条 reflog 的说明，保留所有对象、次序与记录元数据。
+public enum StashRename {
+    private static func error(_ text: String) -> NSError {
+        NSError(domain: "Twig.Stash", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+    }
+
+    public static func run(_ stash: StashEntry, message: String, in directory: URL) async throws {
+        let label = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, !label.utf8.contains(where: { $0 < 32 }) else {
+            throw error("Enter a single-line stash name.")
+        }
+        let backend = try await Git.run(["config", "--get", "extensions.refStorage"], in: directory,
+                                        readOnly: true, allowedStatus: [0, 1])
+        guard backend.status == 1 || backend.text.trimmingCharacters(in: .newlines).lowercased() == "files" else {
+            throw error("Renaming stashes requires a repository using Git's files reference format.")
+        }
+        let common = try await Git.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], in: directory, readOnly: true)
+        let git = URL(fileURLWithPath: String(common.text.dropLast()))
+        let refLock = git.appendingPathComponent("refs/stash.lock")
+        let log = git.appendingPathComponent("logs/refs/stash")
+        let logLock = log.appendingPathExtension("lock")
+        // O_EXCL 风格的占锁失败时，不删除其他进程的锁。
+        try Data().write(to: refLock, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: refLock) }
+        try Data().write(to: logLock, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: logLock) }
+        var data = try Data(contentsOf: log)
+        let lines = data.split(separator: 10, omittingEmptySubsequences: false)
+        let index = stash.index
+        let stale = error("The stash list changed. Refresh and choose the stash again.")
+        guard lines.last?.isEmpty == true, index >= 0, index < lines.count - 1,
+              stash.ref == "stash@{\(index)}" else { throw stale }
+        let record = lines[lines.count - 2 - index]
+        guard let tab = record.firstIndex(of: 9) else { throw stale }
+        let header = record[..<tab].split(separator: 32, maxSplits: 2)
+        let messageRange = (tab + 1)..<record.endIndex
+        guard header.count == 3, header[1].elementsEqual(stash.sha.utf8),
+              record[messageRange].elementsEqual(stash.message.utf8) else { throw stale }
+        data.replaceSubrange(messageRange, with: label.utf8)
+        try data.write(to: log, options: .atomic)
     }
 }
 
@@ -428,8 +542,7 @@ public enum GitCommand {
     public static func stashApply(_ ref: String) -> [String] { ["stash", "apply", ref] }
     public static func stashPop(_ ref: String) -> [String] { ["stash", "pop", ref] }
     public static func stashDrop(_ ref: String) -> [String] { ["stash", "drop", ref] }
-    /// Rename stash 的第一步：以新说明把同一个储藏提交再存一次（放在最前面），之后删掉旧条目。
-    public static func stashStore(_ sha: String, message: String) -> [String] { ["stash", "store", "-m", message, sha] }
+
 
     // MARK: 远程
 
@@ -493,14 +606,32 @@ public enum IgnoreRule {
         return result
     }
 
-    /// 把规则追加到已有内容末尾（保证换行，不重复添加）。
-    public static func append(_ rule: String, to content: String) -> String {
-        let lines = content.components(separatedBy: "\n")
-        if lines.contains(rule) { return content }
-        var result = content
-        if !result.isEmpty && !result.hasSuffix("\n") { result += "\n" }
-        return result + rule + "\n"
+    /// 只追加新字节，保留已有编码、权限和其他进程写入的内容。
+    public static func append(_ rule: String, toFile url: URL) throws {
+        guard !rule.isEmpty, !rule.utf8.contains(where: { $0 == 10 || $0 == 13 || $0 == 0 }) else {
+            throw NSError(domain: "Twig.Ignore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a single-line ignore pattern."])
+        }
+        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o666)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EINVAL) }
+        guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let data = try handle.readToEnd() ?? Data()
+        let bytes = Data(rule.utf8)
+        let exists = data.split(separator: 10).contains { line in
+            (line.last == 13 ? line.dropLast() : line[...]).elementsEqual(bytes)
+        }
+        guard !exists else { return }
+        let newline = data.lastIndex(of: 10).map { $0 > 0 && data[$0 - 1] == 13 } == true ? Data([13, 10]) : Data([10])
+        var addition = !data.isEmpty && data.last != 10 ? newline : Data()
+        addition.append(bytes)
+        addition.append(newline)
+        try handle.write(contentsOf: addition)
     }
+
+
 }
 
 // MARK: - Worktree

@@ -24,16 +24,55 @@ struct DiffHeader: View {
 
 struct DiffView: View {
     let lines: [DiffLine]
+    let source: FileDiffSource?
     var placeholder = "No file selected"
     /// 超过这个行数的 diff 先不渲染，避免大文件（如锁文件、生成文件）卡住界面。
     static let largeDiffLines = 15_000
     @State private var showLarge = false
+    @State private var saving = false
 
     var body: some View {
+        VStack(spacing: 0) {
+            if lines.last?.isPreviewLimit == true, let source {
+                HStack {
+                    Text("Partial diff preview").foregroundStyle(.secondary)
+                    Spacer()
+                    Button(saving ? "Saving…" : "Save Full Diff…") { save(source) }.disabled(saving)
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                Divider()
+            }
+            content
+        }
+    }
+
+    private func save(_ source: FileDiffSource) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = source.file.fileName + ".diff"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                try await source.save(to: destination)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
         if lines.count > Self.largeDiffLines, !showLarge {
             VStack(spacing: 10) {
-                Text("This diff is large (\(lines.count.formatted()) lines)").foregroundStyle(.secondary)
-                Button("Show Diff") { showLarge = true }
+                if lines.last?.kind == .meta, lines.last?.text == DiffParser.truncationMessage {
+                    Text("Preview limited to the first \((lines.count - 1).formatted()) lines").foregroundStyle(.secondary)
+                    Button("Show Preview") { showLarge = true }
+                } else {
+                    Text("This diff is large (\(lines.count.formatted()) lines)").foregroundStyle(.secondary)
+                    Button("Show Diff") { showLarge = true }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))

@@ -119,9 +119,8 @@ public enum Git {
         }
     }
 
-    public static func runSync(_ arguments: [String], in directory: URL, input: String? = nil,
-                               readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
-                               environment extra: [String: String] = [:]) throws -> GitOutput {
+    static func configuredProcess(_ arguments: [String], in directory: URL,
+                                  readOnly: Bool, environment extra: [String: String] = [:]) -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["-c", "core.quotepath=false", "-c", "color.ui=false"] + arguments
@@ -130,6 +129,13 @@ public enum Git {
         if readOnly { environment["GIT_OPTIONAL_LOCKS"] = "0" }
         environment.merge(extra) { _, new in new }
         process.environment = environment
+        return process
+    }
+
+    public static func runSync(_ arguments: [String], in directory: URL, input: String? = nil,
+                               readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
+                               environment extra: [String: String] = [:]) throws -> GitOutput {
+        let process = configuredProcess(arguments, in: directory, readOnly: readOnly, environment: extra)
         let output = Pipe(), error = Pipe()
         process.standardOutput = output
         process.standardError = error

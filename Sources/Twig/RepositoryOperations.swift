@@ -193,9 +193,9 @@ extension RepositoryModel {
         showConflictsIfAny()
     }
 
-    func interactiveRebase(_ items: [RebaseItem], base: Target, updateRefs: Bool) async {
+    func interactiveRebase(_ items: [RebaseItem], plan: InteractiveRebase.Plan, updateRefs: Bool) async {
         await perform("Rebasing…", mayConflict: true) {
-            try await InteractiveRebase.run(items, base: base.revision, updateRefs: updateRefs, in: directory)
+            try await InteractiveRebase.run(items, plan: plan, updateRefs: updateRefs, in: directory)
         }
         showConflictsIfAny()
     }
@@ -338,9 +338,7 @@ extension RepositoryModel {
 
     func renameStash(_ stash: StashEntry, to message: String) async {
         await perform("Renaming stash…") {
-            try await Git.run(GitCommand.stashStore(stash.sha, message: message), in: directory)
-            // store 把新条目放到最前面，原条目序号加一。
-            try await Git.run(GitCommand.stashDrop("stash@{\(stash.index + 1)}"), in: directory)
+            try await StashRename.run(stash, message: message, in: directory)
         }
     }
 
@@ -409,12 +407,10 @@ extension RepositoryModel {
 
     /// 把规则追加到仓库根目录的 .gitignore。
     func ignore(_ pattern: String) async {
-        let rule = pattern.trimmingCharacters(in: .whitespaces)
-        guard !rule.isEmpty else { return }
+        guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         await perform("Updating .gitignore…") {
             let url = directory.appendingPathComponent(".gitignore")
-            let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            try IgnoreRule.append(rule, to: content).write(to: url, atomically: true, encoding: .utf8)
+            try await Task.detached { try IgnoreRule.append(pattern, toFile: url) }.value
         }
     }
 
@@ -456,13 +452,6 @@ extension RepositoryModel {
     func compareFiles(_ commit: Commit) async -> [FileChange] {
         guard let output = try? await Git.run(GitCommand.diffNameStatus(base: commit.sha), in: directory, readOnly: true) else { return [] }
         return await Task.detached { NameStatusParser.parse(output.data) }.value
-    }
-
-    func compareDiff(_ commit: Commit, file: FileChange) async -> [DiffLine] {
-        let paths = [file.oldPath, file.path].compactMap { $0 }
-        guard let output = try? await Git.run(GitCommand.diffFile(base: commit.sha, paths: paths), in: directory, readOnly: true)
-        else { return [] }
-        return await Task.detached { DiffParser.parse(output.text) }.value
     }
 }
 

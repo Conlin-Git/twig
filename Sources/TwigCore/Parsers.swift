@@ -155,79 +155,23 @@ public struct DiffLine: Identifiable, Hashable, Sendable {
     public let text: String
     /// 行内变化区间（字符偏移），用于高亮单词级改动。
     public var highlight: Range<Int>?
+    /// 末尾提示行标记整个预览已截断，界面可同时提供完整导出。
+    public var isPreviewLimit = false
 }
 
 public enum DiffParser {
     public static let lineLimit = 30_000
+    public static let truncationMessage = "Diff preview limit reached. Remaining content is hidden."
+
+    static let byteLimit = 4 * 1024 * 1024
+    static let lineByteLimit = 8 * 1024
+    static let highlightByteLimit = 1_024
 
     public static func parse(_ text: String) -> [DiffLine] {
-        var lines: [DiffLine] = []
-        var oldLine = 0, newLine = 0
-        var inHunk = false
-        var combined = false
-        for raw in text.components(separatedBy: "\n") {
-            if lines.count >= lineLimit {
-                lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil,
-                                      text: "Diff is too large, the rest is hidden."))
-                break
-            }
-            let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
-            if line.hasPrefix("diff ") { inHunk = false; continue }
-            if line.hasPrefix("@@") {
-                inHunk = true
-                combined = line.hasPrefix("@@@")
-                let numbers = hunkStart(line)
-                oldLine = numbers.0
-                newLine = numbers.1
-                lines.append(DiffLine(id: lines.count, kind: .hunk, oldNumber: nil, newNumber: nil, text: line))
-                continue
-            }
-            if !inHunk {
-                if line.hasPrefix("Binary files") {
-                    lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: "Binary file"))
-                }
-                continue
-            }
-            if line.hasPrefix("\\") {
-                lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: line))
-                continue
-            }
-            if combined {
-                let marks = line.prefix(2)
-                let body = expandTabs(String(line.dropFirst(min(2, line.count))))
-                if marks.contains("-") {
-                    lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: nil, newNumber: nil, text: body))
-                } else if marks.contains("+") {
-                    lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
-                    newLine += 1
-                } else {
-                    lines.append(DiffLine(id: lines.count, kind: .context, oldNumber: nil, newNumber: newLine, text: body))
-                    newLine += 1
-                }
-                continue
-            }
-            guard let marker = line.first else {
-                // 末尾空行
-                continue
-            }
-            let body = expandTabs(String(line.dropFirst()))
-            switch marker {
-            case "+":
-                lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
-                newLine += 1
-            case "-":
-                lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: oldLine, newNumber: nil, text: body))
-                oldLine += 1
-            case " ":
-                lines.append(DiffLine(id: lines.count, kind: .context, oldNumber: oldLine, newNumber: newLine, text: body))
-                oldLine += 1
-                newLine += 1
-            default:
-                inHunk = false
-            }
-        }
-        highlightWordChanges(&lines)
-        return lines
+        var parser = DiffPreviewParser()
+        var input = text
+        input.withUTF8 { parser.consume($0) }
+        return parser.finish()
     }
 
     static func hunkStart(_ line: String) -> (Int, Int) {
@@ -255,7 +199,9 @@ public enum DiffParser {
             let removedCount = addedStart - removedStart, addedCount = index - addedStart
             guard removedCount == addedCount, removedCount > 0 else { continue }
             for offset in 0..<removedCount {
-                let old = Array(lines[removedStart + offset].text), new = Array(lines[addedStart + offset].text)
+                let oldText = lines[removedStart + offset].text, newText = lines[addedStart + offset].text
+                guard oldText.utf8.count <= highlightByteLimit, newText.utf8.count <= highlightByteLimit else { continue }
+                let old = Array(oldText), new = Array(newText)
                 var prefix = 0
                 while prefix < old.count, prefix < new.count, old[prefix] == new[prefix] { prefix += 1 }
                 var suffix = 0
@@ -265,6 +211,121 @@ public enum DiffParser {
                 if prefix < old.count - suffix { lines[removedStart + offset].highlight = prefix..<(old.count - suffix) }
                 if prefix < new.count - suffix { lines[addedStart + offset].highlight = prefix..<(new.count - suffix) }
             }
+        }
+    }
+}
+
+/// 按 LF 字节拆行，管道分块可以落在 CRLF 或多字节 UTF-8 字符中间。
+struct DiffPreviewParser {
+    private var lines: [DiffLine] = []
+    private var oldLine = 0, newLine = 0
+    private var inHunk = false, combined = false
+    private var partial: [UInt8] = []
+    private var clippedLine = false
+    private var hasClippedLines = false
+    private var bytesRead = 0
+    private(set) var truncated = false
+
+    mutating func consume(_ chunk: UnsafeBufferPointer<UInt8>) {
+        var start = 0
+        let end = min(chunk.count, DiffParser.byteLimit - bytesRead)
+        bytesRead += end
+        while start < end, !truncated {
+            let newline = chunk[start..<end].firstIndex(of: 10)
+            let stop = newline ?? end
+            let limit = min(stop - start, DiffParser.lineByteLimit - partial.count)
+            partial.append(contentsOf: chunk[start..<(start + limit)])
+            if limit < stop - start { clippedLine = true }
+            if newline != nil { flushLine() }
+            start = stop + 1
+        }
+        if end < chunk.count, !truncated {
+            if !partial.isEmpty {
+                clippedLine = true
+                flushLine()
+            }
+            truncated = true
+        }
+    }
+
+    mutating func finish() -> [DiffLine] {
+        if !partial.isEmpty, !truncated { flushLine() }
+        if truncated || hasClippedLines {
+            let notice = truncated ? DiffParser.truncationMessage : "Long lines have been shortened in this preview."
+            lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: notice, isPreviewLimit: true))
+        }
+        DiffParser.highlightWordChanges(&lines)
+        return lines
+    }
+
+    private mutating func flushLine() {
+        guard lines.count < DiffParser.lineLimit else { truncated = true; return }
+        if partial.last == 13 { partial.removeLast() }
+        // 字节上限可能截在多字节字符中间，只保留其前完整的 UTF-8 内容。
+        if clippedLine, let lead = partial.lastIndex(where: { $0 & 0xc0 != 0x80 }) {
+            let byte = partial[lead]
+            let length = byte < 0x80 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4
+            if partial.count - lead < length { partial.removeSubrange(lead...) }
+        }
+        var line = String(decoding: partial, as: UTF8.self)
+        if clippedLine {
+            line += " … [line truncated]"
+            hasClippedLines = true
+        }
+        partial.removeAll(keepingCapacity: true)
+        clippedLine = false
+        if line.hasPrefix("diff ") { inHunk = false; return }
+        if line.hasPrefix("@@") {
+            inHunk = true
+            combined = line.hasPrefix("@@@")
+            let numbers = DiffParser.hunkStart(line)
+            oldLine = numbers.0
+            newLine = numbers.1
+            lines.append(DiffLine(id: lines.count, kind: .hunk, oldNumber: nil, newNumber: nil, text: line))
+            return
+        }
+        if !inHunk {
+            if line.hasPrefix("Binary files") {
+                lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: "Binary file"))
+            }
+            return
+        }
+        if line.hasPrefix("\\") {
+            lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: line))
+            return
+        }
+        if combined {
+            let marks = line.prefix(2)
+            let body = DiffParser.expandTabs(String(line.dropFirst(min(2, line.count))))
+            if marks.contains("-") {
+                lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: nil, newNumber: nil, text: body))
+            } else if marks.contains("+") {
+                lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
+                newLine += 1
+            } else {
+                lines.append(DiffLine(id: lines.count, kind: .context, oldNumber: nil, newNumber: newLine, text: body))
+                newLine += 1
+            }
+            return
+        }
+        guard let marker = line.first else {
+            // 末尾空行
+            return
+        }
+        let body = DiffParser.expandTabs(String(line.dropFirst()))
+        switch marker {
+        case "+":
+            lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
+            newLine += 1
+        case "-":
+            lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: oldLine, newNumber: nil, text: body))
+            oldLine += 1
+        case " ":
+            lines.append(DiffLine(id: lines.count, kind: .context, oldNumber: oldLine, newNumber: newLine, text: body))
+            oldLine += 1
+            newLine += 1
+        default:
+            inHunk = false
         }
     }
 }

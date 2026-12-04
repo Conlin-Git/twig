@@ -132,6 +132,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var loaded = false
 
     @Published var selectedChangeIDs: Set<String> = [] { didSet { if oldValue != selectedChangeIDs { reloadChangeDiff() } } }
+    private(set) var changeDiffSource: FileDiffSource?
     @Published private(set) var changeDiff: [DiffLine] = []
     @Published var collapsedFolders: Set<String> = [] {
         didSet {
@@ -161,6 +162,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     /// 提交详情文件树中收起的文件夹；切换到其他提交时重置。
     private(set) var collapsedCommitFolders: Set<String> = []
     @Published var selectedCommitFileID: String? { didSet { if oldValue != selectedCommitFileID { reloadCommitFileDiff() } } }
+    private(set) var commitDiffSource: FileDiffSource?
     @Published private(set) var commitFileDiff: [DiffLine] = []
     @Published var scrollTarget: String?
 
@@ -177,13 +179,20 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published var expandedNodes: Set<String> = []
     @Published var sidebarSelection: String?
 
-    var isActive = false { didSet { if isActive && needsRefresh { Task { await refresh() } } } }
-    private var needsRefresh = false
+    var isActive = false {
+        didSet {
+            guard isActive, !oldValue else { return }
+            if !loaded { pendingEvents = .all }
+            scheduleEventRefresh()
+        }
+    }
+    private var pendingEvents: RepositoryRefresh = []
+    private var eventTask: Task<Void, Never>?
     /// 两个窗口可以各自打开同一工作树；checkout/add 等多步写操作需共用互斥范围。
     private static var busyWorktrees: Set<URL> = []
     private let worktreeKey: URL
     private var refreshing = false
-    private var refreshPending = false
+    private var pendingRefresh: RepositoryRefresh = []
     private var refsSignature = ""
     private var watcher: DirectoryWatcher?
     private var diffTask: Task<Void, Never>?
@@ -199,10 +208,17 @@ final class RepositoryModel: ObservableObject, Identifiable {
     init(info: RepositoryInfo) {
         self.info = info
         worktreeKey = info.gitDirectory.resolvingSymlinksInPath().standardizedFileURL
-        var paths = [info.root.path]
-        if !info.gitDirectory.path.hasPrefix(info.root.path + "/") { paths.append(info.gitDirectory.path) }
-        watcher = DirectoryWatcher(paths: paths, ignoring: ["/.git/objects", "/.git/logs", "/objects/", "/logs/"]) { [weak self] in
-            self?.fileSystemChanged()
+        let paths = RepositoryWatchPaths(info)
+        watcher = DirectoryWatcher(paths: paths.roots) { [weak self] events, rescan in
+            guard let self else { return }
+            let file = self.selectedChange
+            var changes: RepositoryRefresh = rescan ? .all : []
+            for event in events {
+                changes.formUnion(paths.refresh(for: event, selected: file))
+                if changes == .all { break }
+            }
+            self.pendingEvents.formUnion(changes)
+            self.scheduleEventRefresh()
         }
     }
 
@@ -214,88 +230,112 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     // MARK: - 刷新
 
-    private func fileSystemChanged() {
-        guard activity == nil || refreshing else { return }
-        if isActive { Task { await refresh() } } else { needsRefresh = true }
+    private func scheduleEventRefresh() {
+        guard isActive, activity == nil, !pendingEvents.isEmpty, eventTask == nil else { return }
+        if refreshing {
+            // 监听器不需要等待查询结果；长时间连续写入时仅保留下一批标记。
+            pendingRefresh.formUnion(pendingEvents)
+            pendingEvents = []
+            return
+        }
+        eventTask = Task { [weak self] in
+            // FSEvents 已合并突发写入；同一主线程轮次内合并多个回调。
+            guard let self else { return }
+            self.eventTask = nil
+            guard self.isActive, self.activity == nil, !self.pendingEvents.isEmpty else { return }
+            await self.refresh(self.pendingEvents)
+        }
     }
 
-    func refresh() async {
-        needsRefresh = false
+    func refresh(_ requested: RepositoryRefresh = .all) async {
+        pendingRefresh.formUnion(requested)
+        if isActive || requested == .all {
+            pendingRefresh.formUnion(pendingEvents)
+            pendingEvents = []
+        }
         if refreshing {
-            refreshPending = true
             await withCheckedContinuation { refreshWaiters.append($0) }
             return
         }
         refreshing = true
-        repeat {
-            refreshPending = false
-            await loadState()
-        } while refreshPending
+        while !pendingRefresh.isEmpty {
+            let batch = pendingRefresh
+            pendingRefresh = []
+            await loadState(batch)
+        }
         refreshing = false
         let waiters = refreshWaiters
         refreshWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
     }
 
-    private func loadState() async {
+    private func loadState(_ batch: RepositoryRefresh) async {
         let dir = directory
-        async let statusOutput = try? Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], in: dir, readOnly: true)
-        async let refsOutput = try? Git.run(["for-each-ref", "--format=" + RefParser.format, "refs/heads", "refs/remotes"], in: dir, readOnly: true)
-        async let remotesOutput = try? Git.run(["remote"], in: dir, readOnly: true)
-        async let headOutput = try? Git.run(["symbolic-ref", "--short", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
-        async let shaOutput = try? Git.run(["rev-parse", "--verify", "-q", "HEAD"], in: dir, readOnly: true, allowedStatus: [0, 1])
-
-        async let tagsOutput = try? Git.run(["for-each-ref", "--sort=-creatordate", "--format=" + TagParser.format, "refs/tags"],
-                                            in: dir, readOnly: true)
-        async let stashOutput = try? Git.run(["stash", "list", "--format=" + StashParser.format], in: dir, readOnly: true)
-        async let worktreeOutput = try? Git.run(WorktreeParser.arguments, in: dir, readOnly: true)
-        // 文件很多时解析也要时间，放到后台线程。
+        @Sendable func read(_ group: RepositoryRefresh, _ arguments: [String], allowed: Set<Int32> = [0]) async -> GitOutput? {
+            guard batch.contains(group) else { return nil }
+            return try? await Git.run(arguments, in: dir, readOnly: true, allowedStatus: allowed)
+        }
+        async let statusOutput = read(.status, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        async let refsOutput = read(.branches, ["for-each-ref", "--format=" + RefParser.format, "refs/heads", "refs/remotes"])
+        async let remotesOutput = read(.remotes, ["remote"])
+        async let headOutput = read(.head, ["symbolic-ref", "--short", "-q", "HEAD"], allowed: [0, 1])
+        async let shaOutput = read(.head, ["rev-parse", "--verify", "-q", "HEAD"], allowed: [0, 1])
+        async let tagsOutput = read(.tags, ["for-each-ref", "--sort=-creatordate", "--format=" + TagParser.format, "refs/tags"])
+        async let stashOutput = read(.stashes, ["stash", "list", "--format=" + StashParser.format])
+        async let worktreeOutput = read(.worktrees, WorktreeParser.arguments)
         let statusData = (await statusOutput)?.data, refsText = (await refsOutput)?.text
         let previousData = lastStatusData, previousStatus = status
         typealias Changes = (status: WorkingStatus, unstaged: [FileTreeRow]?, staged: [FileTreeRow]?)
-        let (changes, newBranches) = await Task.detached(priority: .userInitiated) { () -> (Changes?, [BranchRef]) in
-            let refs = refsText.map { RefParser.parse($0) } ?? []
+        let (changes, newBranches) = await Task.detached(priority: .userInitiated) { () -> (Changes?, [BranchRef]?) in
+            let refs = refsText.map { RefParser.parse($0) }
             guard let statusData, statusData != previousData else { return (nil, refs) }
             let parsed = StatusParser.parse(statusData)
             let unstaged = parsed.unstaged == previousStatus.unstaged ? nil : FileTree.rows(for: parsed.unstaged)
             let staged = parsed.staged == previousStatus.staged ? nil : FileTree.rows(for: parsed.staged)
             return ((parsed, unstaged, staged), refs)
         }.value
-        let newRemotes = (await remotesOutput)?.text.split(separator: "\n").map(String.init) ?? []
+        let newRemotes = (await remotesOutput)?.text.split(separator: "\n").map(String.init)
         let head = (await headOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let sha = (await shaOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let previousSelection = selectedChange
         if let statusData { lastStatusData = statusData }
         if let (newStatus, unstaged, staged) = changes {
             status = newStatus
             if let unstaged { expandedUnstaged = unstaged; updateRows(staged: false) }
             if let staged { expandedStaged = staged; updateRows(staged: true) }
         }
-        let kept = selectedChangeIDs.filter(status.contains(id:))
-        if kept != selectedChangeIDs { selectedChangeIDs = kept }
-        else if selectedChange != nil { reloadChangeDiff() } // XY 相同时，工作区内容也可能已改变。
-        let newTags = (await tagsOutput).map { TagParser.parse($0.text) } ?? []
-        let newStashes = (await stashOutput).map { StashParser.parse($0.text) } ?? []
-        if tags != newTags { tags = newTags }
-        if stashes != newStashes { stashes = newStashes }
-        let newWorktrees = (await worktreeOutput).map { WorktreeParser.parse($0.data) } ?? []
-        if worktrees != newWorktrees { worktrees = newWorktrees }
-        if branches != newBranches { branches = newBranches }
-        let branch = (head?.isEmpty ?? true) ? nil : head
-        let revision = (sha?.isEmpty ?? true) ? nil : sha
-        if headBranch != branch { headBranch = branch }
-        if headSHA != revision { headSHA = revision }
-        await updateMergeState(OperationState.detect(gitDirectory: info.gitDirectory))
-        let existing = Set(newBranches.map(\.fullName))
-        if filteredRefs.contains(where: { !existing.contains($0) }) { filteredRefs.removeAll { !existing.contains($0) } }
-        if remotes != newRemotes { remotes = newRemotes }
-        if !loaded {
+        if batch.contains(.status) || batch.contains(.selectedDiff) {
+            let kept = selectedChangeIDs.filter(status.contains(id:))
+            if kept != selectedChangeIDs { selectedChangeIDs = kept }
+            else if selectedChange != nil, batch.contains(.selectedDiff) || previousSelection != selectedChange { reloadChangeDiff() }
+        }
+        if let newTags = (await tagsOutput).map({ TagParser.parse($0.text) }), tags != newTags { tags = newTags }
+        if let newStashes = (await stashOutput).map({ StashParser.parse($0.text) }), stashes != newStashes { stashes = newStashes }
+        if let trees = (await worktreeOutput).map({ WorktreeParser.parse($0.data) }), worktrees != trees { worktrees = trees }
+        if let newBranches, branches != newBranches { branches = newBranches }
+        if let head {
+            let branch = head.isEmpty ? nil : head
+            if headBranch != branch { headBranch = branch }
+        }
+        if let sha {
+            let revision = sha.isEmpty ? nil : sha
+            if headSHA != revision { headSHA = revision }
+        }
+        if batch.contains(.operation) { await updateMergeState(OperationState.detect(gitDirectory: info.gitDirectory)) }
+        if let newBranches, !filteredRefs.isEmpty {
+            let existing = Set(newBranches.map(\.fullName))
+            filteredRefs.removeAll { !existing.contains($0) }
+        }
+        if let newRemotes, remotes != newRemotes { remotes = newRemotes }
+        if !loaded, batch == .all {
             loaded = true
             if let current = currentBranch { expandedNodes.formUnion(BranchTree.ancestorIDs(of: current)) }
-            expandedNodes.formUnion(newRemotes.prefix(1).map { "R:" + $0 })
+            expandedNodes.formUnion(remotes.prefix(1).map { "R:" + $0 })
         }
 
-        let signature = ([headSHA ?? "-"] + filteredRefs + newBranches.map { $0.fullName + $0.sha } + newTags.map { $0.name + $0.sha })
+        guard loaded, !batch.intersection([.head, .branches, .tags, .remotes]).isEmpty else { return }
+        let signature = ([headSHA ?? "-", headBranch ?? "-"] + remotes + filteredRefs + branches.map { $0.fullName + $0.sha } + tags.map { $0.name + $0.sha })
             .joined(separator: ",")
         if signature != refsSignature || commits.isEmpty {
             refsSignature = signature
@@ -515,31 +555,21 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private func reloadChangeDiff() {
         diffTask?.cancel()
         guard let file = selectedChange, file.kind != .conflicted else {
+            changeDiffSource = nil
             if !changeDiff.isEmpty { changeDiff = [] }
             return
         }
-        let dir = directory
+        let source = FileDiffSource(file, scope: .changes, in: directory)
+        if changeDiffSource != source {
+            changeDiffSource = nil
+            if !changeDiff.isEmpty { changeDiff = [] }
+        }
         diffTask = Task {
+            let lines = await source.preview()
             guard !Task.isCancelled else { return }
-            let lines = await Self.diff(for: file, in: dir)
-            guard !Task.isCancelled else { return }
+            changeDiffSource = source
             changeDiff = lines
         }
-    }
-
-    private static func diff(for file: FileChange, in dir: URL) async -> [DiffLine] {
-        let arguments: [String]
-        var allowed: Set<Int32> = [0]
-        if file.kind == .untracked {
-            arguments = ["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", file.path]
-            allowed = [0, 1]
-        } else if file.staged {
-            arguments = ["diff", "--cached", "--no-ext-diff", "-M", "--"] + [file.oldPath, file.path].compactMap { $0 }
-        } else {
-            arguments = ["diff", "--no-ext-diff", "--", file.path]
-        }
-        guard let output = try? await Git.run(["--literal-pathspecs"] + arguments, in: dir, readOnly: true, allowedStatus: allowed), !Task.isCancelled else { return [] }
-        return await Task.detached { DiffParser.parse(output.text) }.value
     }
 
     // MARK: - 提交详情
@@ -584,16 +614,19 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private func reloadCommitFileDiff() {
         fileDiffTask?.cancel()
         guard let detail = commitDetail, let file = detail.files.first(where: { $0.id == selectedCommitFileID }) else {
+            commitDiffSource = nil
             commitFileDiff = []
             return
         }
-        let dir = directory
+        let source = FileDiffSource(file, scope: .commit(detail.commit.sha), in: directory)
+        if commitDiffSource != source {
+            commitDiffSource = nil
+            if !commitFileDiff.isEmpty { commitFileDiff = [] }
+        }
         fileDiffTask = Task {
-            let arguments = ["--literal-pathspecs", "show", "--format=", "--no-ext-diff", "-M", "--diff-merges=first-parent", detail.commit.sha, "--"]
-                + [file.oldPath, file.path].compactMap { $0 }
-            let text = (try? await Git.run(arguments, in: dir, readOnly: true))?.text ?? ""
-            let lines = await Task.detached { DiffParser.parse(text) }.value
+            let lines = await source.preview()
             guard !Task.isCancelled else { return }
+            commitDiffSource = source
             commitFileDiff = lines
         }
     }
@@ -675,6 +708,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         do { try await body() } catch { commandError = error }
         await refresh()
         activity = nil
+        scheduleEventRefresh()
         if let error = commandError {
             // 仅新产生的未合并索引项由 Resolve 面板处理。hook、锁或其他失败保留原始错误。
             let enteredConflict = mayConflict && (error as? GitError)?.status == 1 && !conflictedFiles.isEmpty

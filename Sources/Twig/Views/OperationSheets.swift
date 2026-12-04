@@ -388,6 +388,7 @@ struct InteractiveRebaseSheet: View {
     let base: RepositoryModel.Target
     /// 新的在前（与 Fork 一致）；执行时反转为 git 的 todo 顺序。
     @State private var items: [RebaseItem] = []
+    @State private var plan: InteractiveRebase.Plan?
     @State private var selection: String?
     @State private var updateRefs = false
     @State private var loading = true
@@ -459,9 +460,10 @@ struct InteractiveRebaseSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Rebase") {
+                    guard let plan else { return }
                     let todo = Array(items.reversed()), update = updateRefs
                     dismiss()
-                    Task { await repo.interactiveRebase(todo, base: base, updateRefs: update) }
+                    Task { await repo.interactiveRebase(todo, plan: plan, updateRefs: update) }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(loading || items.isEmpty || validation != nil)
@@ -472,7 +474,9 @@ struct InteractiveRebaseSheet: View {
         .frame(width: 760, height: 520)
         .task {
             do {
-                items = try await InteractiveRebase.load(base: base.revision, in: repo.directory).reversed()
+                let loaded = try await InteractiveRebase.load(base: base.revision, in: repo.directory)
+                plan = loaded
+                items = loaded.items.reversed()
                 selection = items.first?.id
             } catch {
                 loadError = error.localizedDescription
@@ -514,7 +518,7 @@ struct CompareSheet: View {
     @State private var files: [FileChange] = []
     @State private var rows: [FileTreeRow] = []
     @State private var selection: String?
-    @State private var diff: [DiffLine] = []
+    @State private var preview: (source: FileDiffSource, lines: [DiffLine])?
     @State private var loading = true
     @Environment(\.dismiss) private var dismiss
 
@@ -539,7 +543,8 @@ struct CompareSheet: View {
                 VStack(spacing: 0) {
                     DiffHeader(file: files.first { $0.id == selection })
                     Divider()
-                    DiffView(lines: diff, placeholder: loading ? "Loading…" : files.isEmpty ? "No changes" : "Select a file")
+                    let current = preview.flatMap { $0.source.file.id == selection && $0.source.scope == .compare(commit.sha) ? $0 : nil }
+                    DiffView(lines: current?.lines ?? [], source: current?.source, placeholder: loading ? "Loading…" : files.isEmpty ? "No changes" : "Select a file")
                         .id(selection)
                 }
                 .frame(minWidth: 420)
@@ -560,9 +565,10 @@ struct CompareSheet: View {
             loading = false
         }
         .task(id: selection) {
-            guard let file = files.first(where: { $0.id == selection }) else { diff = []; return }
-            let lines = await repo.compareDiff(commit, file: file)
-            if !Task.isCancelled { diff = lines }
+            guard let file = files.first(where: { $0.id == selection }) else { preview = nil; return }
+            let source = FileDiffSource(file, scope: .compare(commit.sha), in: repo.directory)
+            let lines = await source.preview()
+            if !Task.isCancelled { preview = (source, lines) }
         }
     }
 }

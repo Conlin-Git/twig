@@ -2,55 +2,205 @@ import Foundation
 
 // MARK: - 提交图
 
+/// 所有行共享泳道的变更记录，需要完整快照时根据行号查回该时刻的目标提交。
+fileprivate final class LaneHistory: Sendable {
+    struct Change: Sendable {
+        let row: Int
+        let target: String?
+    }
+
+    let columns: [[Change]]
+
+    init(columns: [[Change]]) { self.columns = columns }
+
+    func snapshot(at row: Int, width: Int) -> [String?] {
+        columns.prefix(width).map { changes in
+            var low = 0, high = changes.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if changes[mid].row <= row { low = mid + 1 } else { high = mid }
+            }
+            return low == 0 ? nil : changes[low - 1].target
+        }
+    }
+}
+
 public struct GraphRow: Sendable, Hashable {
     public let sha: String
     public let column: Int
-    /// 进入本行时每条泳道等待的提交。
-    public let before: [String?]
-    /// 离开本行时每条泳道等待的提交。
-    public let after: [String?]
     public let parents: [String]
+    fileprivate enum Lanes: Sendable {
+        case narrow(before: [String?], after: [String?])
+        case wide(LaneHistory, row: Int, beforeWidth: Int, afterWidth: Int, drawing: [DrawingLane])
+    }
+    fileprivate let lanes: Lanes
 
+    /// 多条泳道叠到最右侧时，仍按原列号取色以保留边的绘制顺序。
+    public struct DrawingLane: Sendable, Hashable {
+        public let column: Int
+        public let incoming: Bool
+        public let outgoing: Bool
+        public let through: Bool
+    }
+
+    public var drawingLanes: [DrawingLane] {
+        switch lanes {
+        case .wide(_, _, _, _, let drawing): return drawing
+        case .narrow(let before, let after):
+            return (0..<max(before.count, after.count)).compactMap { index in
+                let old = index < before.count ? before[index] : nil
+                let new = index < after.count ? after[index] : nil
+                guard old != nil || new != nil else { return nil }
+                return DrawingLane(column: index, incoming: old == sha,
+                                   outgoing: new.map(parents.contains) ?? false, through: old != nil && old != sha)
+            }
+        }
+    }
+
+    public var before: [String?] {
+        switch lanes {
+        case .narrow(let before, _): return before
+        case .wide(let history, let row, let width, _, _): return history.snapshot(at: row - 1, width: width)
+        }
+    }
+    public var after: [String?] {
+        switch lanes {
+        case .narrow(_, let after): return after
+        case .wide(let history, let row, _, let width, _): return history.snapshot(at: row, width: width)
+        }
+    }
     public var isMerge: Bool { parents.count > 1 }
-
-    /// 本行实际占用的泳道数：Fork 的提交标题紧跟在本行最右侧的泳道之后。
     public var usedColumns: Int {
-        let lastBefore = before.lastIndex { $0 != nil } ?? -1
-        let lastAfter = after.lastIndex { $0 != nil } ?? -1
-        return max(lastBefore, lastAfter, column) + 1
+        switch lanes {
+        case .narrow(let before, let after): return max(column + 1, before.count, after.count)
+        case .wide(_, _, let before, let after, _): return max(column + 1, before, after)
+        }
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        if case .wide(let a, let i, _, _, _) = lhs.lanes, case .wide(let b, let j, _, _, _) = rhs.lanes,
+           a === b, i == j { return true }
+        return lhs.sha == rhs.sha && lhs.column == rhs.column && lhs.parents == rhs.parents &&
+            lhs.usedColumns == rhs.usedColumns &&
+            lhs.before == rhs.before && lhs.after == rhs.after
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sha)
+        hasher.combine(column)
+        hasher.combine(parents)
+        hasher.combine(usedColumns)
     }
 }
 
 public enum CommitGraph {
-    public static func layout(_ commits: [Commit]) -> (rows: [GraphRow], width: Int) {
+    /// 超出显示范围的泳道都绘制在最右侧一列。
+    public static let displayColumns = 24
+
+    private struct RowLayout {
+        let column: Int
+        let beforeWidth: Int
+        let afterWidth: Int
+        let drawing: [GraphRow.DrawingLane]
+    }
+
+    private static func drawing(incoming: IndexSet, outgoing: IndexSet, through: IndexSet) -> [GraphRow.DrawingLane] {
+        let edge = displayColumns - 1
+        // 边缘处相同形状的线段重叠，保留每种形状最后绘制的列号和颜色。
+        var result: [GraphRow.DrawingLane] = []
+        let last = max(incoming.last ?? -1, outgoing.last ?? -1, through.last ?? -1)
+        for column in 0..<min(last + 1, edge) {
+            let joins = incoming.contains(column), leaves = outgoing.contains(column), passes = through.contains(column)
+            if joins || leaves || passes {
+                result.append(.init(column: column, incoming: joins, outgoing: leaves, through: passes))
+            }
+        }
+        if last >= edge {
+            let overflow = Set([incoming.last, outgoing.last, through.last].compactMap { $0 }.filter { $0 >= edge })
+            for column in overflow.sorted() {
+                result.append(.init(column: column, incoming: incoming.last == column,
+                                    outgoing: outgoing.last == column, through: through.last == column))
+            }
+        }
+        return result
+    }
+
+    /// 常见的窄图沿用小数组布局，不建立宽图的历史索引。超出显示宽度再换用宽图算法。
+    private static func narrowLayout(_ commits: [Commit]) -> (rows: [GraphRow], width: Int)? {
         var lanes: [String?] = []
         var rows: [GraphRow] = []
-        var width = 1
         rows.reserveCapacity(commits.count)
+        var width = 1
         for commit in commits {
             let before = lanes
-            var column = lanes.firstIndex { $0 == commit.sha }
-            if column == nil {
-                if let free = lanes.firstIndex(where: { $0 == nil }) {
-                    column = free
-                } else {
-                    lanes.append(nil)
-                    column = lanes.count - 1
-                }
-            }
-            let node = column!
-            for index in lanes.indices where lanes[index] == commit.sha { lanes[index] = nil }
+            let node = lanes.firstIndex(of: commit.sha) ?? lanes.firstIndex(of: nil) ?? lanes.count
+            guard node < displayColumns else { return nil }
+            if node == lanes.count { lanes.append(nil) }
+            for column in lanes.indices where lanes[column] == commit.sha { lanes[column] = nil }
             lanes[node] = commit.parents.first
-            for parent in commit.parents.dropFirst() where !lanes.contains(where: { $0 == parent }) {
-                if let free = lanes.firstIndex(where: { $0 == nil }) {
-                    lanes[free] = parent
-                } else {
+            for parent in commit.parents.dropFirst() where !lanes.contains(parent) {
+                if let free = lanes.firstIndex(of: nil) { lanes[free] = parent }
+                else {
+                    guard lanes.count < displayColumns else { return nil }
                     lanes.append(parent)
                 }
             }
             while let last = lanes.last, last == nil { lanes.removeLast() }
-            rows.append(GraphRow(sha: commit.sha, column: node, before: before, after: lanes, parents: commit.parents))
+            rows.append(GraphRow(sha: commit.sha, column: node, parents: commit.parents,
+                                 lanes: .narrow(before: before, after: lanes)))
             width = max(width, before.count, lanes.count, node + 1)
+        }
+        return (rows, width)
+    }
+
+    public static func layout(_ commits: [Commit]) -> (rows: [GraphRow], width: Int) {
+        if let narrow = narrowLayout(commits) { return narrow }
+        var active = IndexSet()
+        var waiting: [String: IndexSet] = [:]
+        var columns: [[LaneHistory.Change]] = []
+        var layouts = [RowLayout]()
+        layouts.reserveCapacity(commits.count)
+        var width = 1
+
+        func record(_ target: String?, in column: Int, at row: Int) {
+            if column == columns.count { columns.append([]) }
+            // 同一行有可能先释放再复用这条泳道。
+            if columns[column].last?.row == row { columns[column].removeLast() }
+            columns[column].append(.init(row: row, target: target))
+        }
+        func firstFree() -> Int {
+            guard let first = active.rangeView.first, first.lowerBound == 0 else { return 0 }
+            return first.upperBound
+        }
+        for (row, commit) in commits.enumerated() {
+            let beforeWidth = (active.last ?? -1) + 1
+            let incoming = waiting.removeValue(forKey: commit.sha) ?? []
+            let node = incoming.first ?? firstFree()
+            active.subtract(incoming)
+            let through = active
+            for column in incoming { record(nil, in: column, at: row) }
+
+            var outgoing = IndexSet()
+            for (index, parent) in commit.parents.enumerated() {
+                if index == 0 || waiting[parent] == nil {
+                    let column = index == 0 ? node : firstFree()
+                    active.insert(column)
+                    waiting[parent, default: []].insert(column)
+                    record(parent, in: column, at: row)
+                }
+                if let columns = waiting[parent] { outgoing.formUnion(columns) }
+            }
+            let afterWidth = (active.last ?? -1) + 1
+            layouts.append(RowLayout(column: node, beforeWidth: beforeWidth, afterWidth: afterWidth,
+                                     drawing: drawing(incoming: incoming, outgoing: outgoing, through: through)))
+            width = max(width, beforeWidth, afterWidth, node + 1)
+        }
+
+        let history = LaneHistory(columns: columns)
+        let rows = layouts.enumerated().map { index, layout in
+            GraphRow(sha: commits[index].sha, column: layout.column, parents: commits[index].parents,
+                     lanes: .wide(history, row: index, beforeWidth: layout.beforeWidth,
+                                  afterWidth: layout.afterWidth, drawing: layout.drawing))
         }
         return (rows, width)
     }

@@ -52,7 +52,7 @@ struct CommitListView: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        let graphColumns = min(repo.graphWidth, 24)
+        let graphColumns = min(repo.graphWidth, CommitGraph.displayColumns)
         let graphWidth = CGFloat(graphColumns) * laneWidth + 12
         let remotes = Set(repo.remotes)
         ScrollViewReader { proxy in
@@ -264,26 +264,27 @@ private struct GraphCell: View {
                 context.stroke(path, with: .color(Palette.lane(column)),
                                style: StrokeStyle(lineWidth: Self.lineWidth, lineCap: .round, lineJoin: .round))
             }
-            for (index, value) in row.before.enumerated() {
-                guard let value else { continue }
+            let lanes = row.drawingLanes
+            for lane in lanes where lane.incoming || lane.through {
+                let index = lane.column
                 var path = Path()
                 path.move(to: CGPoint(x: x(index), y: 0))
-                if value == row.sha {
+                if lane.incoming {
                     path.addQuadCurve(to: CGPoint(x: x(row.column), y: mid), control: CGPoint(x: x(index), y: mid))
                 } else {
                     path.addLine(to: CGPoint(x: x(index), y: mid))
                 }
                 stroke(path, index)
             }
-            for (index, value) in row.after.enumerated() {
-                guard let value else { continue }
-                if row.parents.contains(value) {
+            for lane in lanes {
+                let index = lane.column
+                if lane.outgoing {
                     var path = Path()
                     path.move(to: CGPoint(x: x(row.column), y: mid))
                     path.addQuadCurve(to: CGPoint(x: x(index), y: size.height), control: CGPoint(x: x(index), y: mid))
                     stroke(path, index)
                 }
-                if index < row.before.count, row.before[index] == value, value != row.sha {
+                if lane.through {
                     var path = Path()
                     path.move(to: CGPoint(x: x(index), y: mid))
                     path.addLine(to: CGPoint(x: x(index), y: size.height))
@@ -385,7 +386,7 @@ struct CommitDetailView: View {
                 VStack(spacing: 0) {
                     DiffHeader(file: detail.files.first { $0.id == repo.selectedCommitFileID })
                     Divider()
-                    DiffView(lines: repo.commitFileDiff, placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
+                    DiffView(lines: repo.commitFileDiff, source: detail.commit.sha == repo.selectedCommitSHA ? repo.commitDiffSource : nil, placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
                         .id(repo.selectedCommitFileID)
                 }
                 .frame(minWidth: 320, maxWidth: .infinity)
