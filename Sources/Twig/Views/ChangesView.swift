@@ -55,6 +55,7 @@ struct FileListPane: View {
             }
             Divider()
             ChangeFileTable(repo: repo, staged: staged)
+                .background(Palette.files)
         }
     }
 }
@@ -62,6 +63,7 @@ struct FileListPane: View {
 struct FileTreeRowView: View {
     let row: FileTreeRow
     var collapsed = false
+    var showFileIcon = false
     var onToggle: () -> Void = {}
 
     var body: some View {
@@ -85,7 +87,8 @@ struct FileTreeRowView: View {
                 } else {
                     StatusBadge(kind: file.kind)
                 }
-                Image(systemName: "doc").foregroundStyle(.secondary)
+                if showFileIcon { CommitFileIcon(name: file.fileName) }
+                else { Image(systemName: "doc").foregroundStyle(.secondary) }
                 Text(row.name).lineLimit(1).truncationMode(.middle)
                     .strikethrough(file.kind == .deleted, color: .secondary)
             }
@@ -130,7 +133,7 @@ struct CommitComposer: View {
                     .frame(minHeight: 21)
             }
             .font(.system(size: 12))
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(Palette.canvas)
             .overlay(Rectangle().stroke(Color.primary.opacity(0.35), lineWidth: 1))
 
             HStack {

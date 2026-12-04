@@ -35,6 +35,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         case deleteBranch(BranchRef)
         case deleteTag(TagRef)
         case saveStash([FileChange])
+        case saveSnapshot, leanSettings
         case applyStash(StashEntry)
         case renameStash(StashEntry)
         case remote(String?)
@@ -64,6 +65,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
             case .deleteBranch(let ref): "delete:" + ref.fullName
             case .deleteTag(let tag): "deletetag:" + tag.name
             case .saveStash(let files): "stash:" + files.map(\.id).joined(separator: ",")
+            case .saveSnapshot: "snapshot"
+            case .leanSettings: "leanSettings"
             case .applyStash(let stash): "applystash:" + stash.sha
             case .renameStash(let stash): "renamestash:" + stash.sha
             case .remote(let name): "remote:" + (name ?? "")
@@ -123,6 +126,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
     @Published private(set) var status = WorkingStatus()
     @Published private(set) var branches: [BranchRef] = []
+    @Published private(set) var submodulePaths: [String] = []
     @Published private(set) var remotes: [String] = []
     @Published private(set) var tags: [TagRef] = []
     @Published private(set) var stashes: [StashEntry] = []
@@ -153,6 +157,13 @@ final class RepositoryModel: ObservableObject, Identifiable {
     /// 已折叠的合并提交。
     @Published private(set) var collapsedMerges: Set<String> = []
     private var loadedCommits: [Commit] = []
+    private var loadedHistoryRefs: [String]?
+    private var submoduleStamp: String?
+    private var historyGeneration = 0
+    private var pendingCommit: String?
+    enum DetailMode { case commit, changes, tree }
+    @Published var detailMode = DetailMode.changes
+    @Published var detailsCollapsed = false
     /// 当前分支（HEAD）可到达的提交；HEAD 不在已加载提交中时为 nil，此时全部按本分支显示。
     @Published private(set) var currentBranchCommits: Set<String>?
     @Published private(set) var graph: [GraphRow] = []
@@ -171,6 +182,12 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published var amend = false { didSet { if amend && !oldValue { prefillAmendMessage() } } }
 
     @Published private(set) var activity: String?
+    @Published private(set) var activities: [RepositoryActivity] = []
+
+    private func record(_ entry: RepositoryActivity) {
+        activities.insert(entry, at: 0)
+        if activities.count > 100 { activities.removeLast() }
+    }
     @Published var failure: Failure?
     @Published var sheet: Sheet?
     @Published var branchFilter = ""
@@ -243,7 +260,12 @@ final class RepositoryModel: ObservableObject, Identifiable {
             guard let self else { return }
             self.eventTask = nil
             guard self.isActive, self.activity == nil, !self.pendingEvents.isEmpty else { return }
-            await self.refresh(self.pendingEvents)
+            var entry = RepositoryActivity(name: "Refresh repository", background: true)
+            let log = GitActivityLog()
+            await GitActivityLog.$current.withValue(log) { await self.refresh(self.pendingEvents) }
+            entry.finished = Date()
+            entry.output = log.text.isEmpty ? "Processed local repository changes." : log.text
+            self.record(entry)
         }
     }
 
@@ -280,6 +302,20 @@ final class RepositoryModel: ObservableObject, Identifiable {
         async let remotesOutput = read(.remotes, ["remote"])
         async let headOutput = read(.head, ["symbolic-ref", "--short", "-q", "HEAD"], allowed: [0, 1])
         async let shaOutput = read(.head, ["rev-parse", "--verify", "-q", "HEAD"], allowed: [0, 1])
+        let modules = dir.appendingPathComponent(".gitmodules")
+        let moduleStamp = try? modules.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let stamp = moduleStamp.map { "\($0.contentModificationDate?.timeIntervalSince1970 ?? 0)-\($0.fileSize ?? 0)" }
+        if stamp != submoduleStamp {
+            submoduleStamp = stamp
+            if stamp != nil, let result = try? await Git.run(["config", "--no-includes", "--file", modules.path, "--null", "--get-regexp", "^submodule[.].*[.]path$"], in: dir, readOnly: true, allowedStatus: [0, 1]) {
+                submodulePaths = result.text.split(separator: "\0").compactMap { value in
+                    guard let marker = value.firstIndex(of: "\n") else { return nil }
+                    let path = String(value[value.index(after: marker)...])
+                    guard !path.isEmpty, !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { return nil }
+                    return path
+                }.sorted()
+            } else { submodulePaths = [] }
+        }
         async let tagsOutput = read(.tags, ["for-each-ref", "--sort=-creatordate", "--format=" + TagParser.format, "refs/tags"])
         async let stashOutput = read(.stashes, ["stash", "list", "--format=" + StashParser.format])
         async let worktreeOutput = read(.worktrees, WorktreeParser.arguments)
@@ -344,6 +380,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     private func loadCommits() async {
+        historyGeneration += 1
+        let generation = historyGeneration, refs = filteredRefs
         var arguments = ["log", "--date-order", "-n", "3000", "-z", "--format=" + LogParser.format]
         if filteredRefs.isEmpty {
             arguments += ["--branches", "--remotes", "--tags"]
@@ -353,17 +391,23 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
         let remoteSet = Set(remotes)
         guard let output = try? await Git.run(arguments + ["--"], in: directory, readOnly: true) else {
-            commits = []; graph = []
+            guard generation == historyGeneration, refs == filteredRefs else { return }
+            loadedHistoryRefs = nil
+            loadedCommits = []; commits = []; graph = []
+            selectedCommitSHA = nil
             return
         }
-        loadedCommits = await Task.detached(priority: .userInitiated) { LogParser.parse(output.data, remotes: remoteSet) }.value
+        let parsed = await Task.detached(priority: .userInitiated) { LogParser.parse(output.data, remotes: remoteSet) }.value
+        guard generation == historyGeneration, refs == filteredRefs else { return }
+        loadedHistoryRefs = refs
+        loadedCommits = parsed
         let loaded = Set(loadedCommits.map(\.sha))
         collapsedMerges = collapsedMerges.filter(loaded.contains)
         await applyCollapse()
     }
 
     /// 按折叠状态得到可见提交并重新排布提交图。
-    private func applyCollapse() async {
+    private func applyCollapse(fallback: String? = nil) async {
         let all = loadedCommits, collapsed = collapsedMerges, head: Set<String> = headSHA.map { [$0] } ?? []
         let headSHA = headSHA
         let (visible, layout, onBranch) = await Task.detached(priority: .userInitiated) { () -> ([Commit], (rows: [GraphRow], width: Int), Set<String>?) in
@@ -372,13 +416,18 @@ final class RepositoryModel: ObservableObject, Identifiable {
             let reachable = headSHA.map { MergeCollapse.reachable(from: $0, in: all) } ?? []
             return (all.filter { !hidden.contains($0.sha) }, CommitGraph.layout(shown), reachable.isEmpty ? nil : reachable)
         }.value
-        guard all == loadedCommits, collapsed == collapsedMerges, headSHA == self.headSHA else { return }
+        guard loadedHistoryRefs == filteredRefs, all == loadedCommits, collapsed == collapsedMerges, headSHA == self.headSHA else { return }
         commits = visible
         currentBranchCommits = onBranch
         graph = layout.rows
         graphWidth = layout.width
-        if selectedCommitSHA == nil || !visible.contains(where: { $0.sha == selectedCommitSHA }) {
-            selectedCommitSHA = visible.first { $0.sha == headSHA }?.sha ?? visible.first?.sha
+        let target = pendingCommit
+        pendingCommit = nil
+        if let target, visible.contains(where: { $0.sha == target }) {
+            selectedCommitSHA = target
+            scrollTarget = target
+        } else if selectedCommitSHA == nil || !visible.contains(where: { $0.sha == selectedCommitSHA }) {
+            selectedCommitSHA = visible.first { $0.sha == fallback }?.sha ?? visible.first { $0.sha == headSHA }?.sha ?? visible.first?.sha
         }
     }
 
@@ -388,13 +437,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     func toggleCollapse(_ commit: Commit) {
         guard commit.parents.count > 1 else { return }
         if collapsedMerges.contains(commit.sha) { collapsedMerges.remove(commit.sha) } else { collapsedMerges.insert(commit.sha) }
-        let selected = selectedCommitSHA
-        Task {
-            await applyCollapse()
-            if selected != selectedCommitSHA || !commits.contains(where: { $0.sha == selected }) {
-                selectedCommitSHA = commit.sha
-            }
-        }
+        Task { await applyCollapse(fallback: commit.sha) }
     }
 
     // MARK: - 文件树缓存
@@ -637,7 +680,9 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     /// 过滤标签，如 'feature/x'、'origin/feature/x'。
     var filterLabels: [String] {
-        filteredRefs.compactMap { name in branches.first { $0.fullName == name }?.name }
+        filteredRefs.map { name in
+            branches.first { $0.fullName == name }?.name ?? tags.first { $0.id == name }?.name ?? String(name.prefix(12))
+        }
     }
 
     /// 点击分支的过滤图标：加入或移出过滤；本地分支同时带上它的上游远程分支（与 Fork 一致）。
@@ -669,26 +714,45 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     private func reloadCommitsForFilter(scrollTo sha: String?) {
+        pendingCommit = sha
         refsSignature = ""
-        Task {
-            await loadCommits()
-            if let sha, commits.contains(where: { $0.sha == sha }) {
-                selectedCommitSHA = sha
-                scrollTarget = sha
-            } else {
-                scrollTarget = selectedCommitSHA
-            }
+        Task { await loadCommits() }
+    }
+
+    func reveal(_ ref: BranchRef) { reveal(sha: ref.sha, refName: ref.fullName) }
+    func reveal(sha: String) { reveal(sha: sha, refName: sha) }
+    func reveal(_ tag: TagRef) { reveal(sha: tag.sha, refName: tag.id) }
+
+    /// 搜索、reflog、父提交和 HEAD 都可定位到当前加载范围之外的不可变提交。
+    func revealCommit(_ sha: String) {
+        guard [40, 64].contains(sha.utf8.count), sha.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0)
+        }) else { return }
+        reveal(sha: sha, refName: sha)
+    }
+
+    private func reveal(sha: String, refName: String) {
+        section = .commits
+        if loadedHistoryRefs == filteredRefs, commits.contains(where: { $0.sha == sha }) {
+            pendingCommit = nil
+            selectedCommitSHA = sha
+            scrollTarget = sha
+        } else if loadedHistoryRefs == filteredRefs, loadedCommits.contains(where: { $0.sha == sha }) {
+            pendingCommit = sha
+            collapsedMerges.subtract(MergeCollapse.enclosing(sha, in: loadedCommits, collapsed: collapsedMerges))
+            Task { await applyCollapse() }
+        } else {
+            // 目标在过滤范围或最近 3000 条以外时，从该引用读取有限长度的历史。
+            if pendingCommit == sha, filteredRefs == [refName] { return }
+            filteredRefs = [refName]
+            reloadCommitsForFilter(scrollTo: sha)
         }
     }
 
-    func reveal(_ ref: BranchRef) { reveal(sha: ref.sha) }
-
-    func reveal(sha: String) {
-        section = .commits
-        if commits.contains(where: { $0.sha == sha }) {
-            selectedCommitSHA = sha
-            scrollTarget = sha
-        }
+    func selectHistoryRow(_ sha: String) {
+        pendingCommit = nil
+        scrollTarget = nil
+        selectedCommitSHA = sha
     }
 
     // MARK: - 操作
@@ -702,12 +766,23 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
         defer { Self.busyWorktrees.remove(worktreeKey) }
         activity = label
+        let entry = RepositoryActivity(name: label)
+        record(entry)
         let previousOperation = displayedOperation
         let hadConflicts = !conflictedFiles.isEmpty
         var commandError: Error?
-        do { try await body() } catch { commandError = error }
+        let log = GitActivityLog()
+        do { try await GitActivityLog.$current.withValue(log) { try await body() } } catch { commandError = error }
         await refresh()
         activity = nil
+        if let i = activities.firstIndex(where: { $0.id == entry.id }) {
+            var finished = entry
+            finished.finished = Date()
+            finished.failed = commandError != nil
+            finished.output = log.transcript(endingWith: commandError)
+            if finished.output.isEmpty { finished.output = "Completed." }
+            activities[i] = finished
+        }
         scheduleEventRefresh()
         if let error = commandError {
             // 仅新产生的未合并索引项由 Resolve 面板处理。hook、锁或其他失败保留原始错误。

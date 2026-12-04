@@ -106,7 +106,7 @@ public struct FileDiffSource: Equatable, Sendable {
         self.directory = directory
     }
 
-    private var arguments: [String] {
+    private var defaultArguments: [String] {
         let paths = [file.oldPath, file.path].compactMap { $0 }
         switch scope {
         case .changes:
@@ -124,19 +124,30 @@ public struct FileDiffSource: Equatable, Sendable {
 
     private var allowedStatus: Set<Int32> { scope == .changes && file.kind == .untracked ? [0, 1] : [0] }
 
-    public func preview() async -> [DiffLine] {
-        (try? await Git.diffPreview(arguments, in: directory, allowedStatus: allowedStatus)) ?? []
+    private func arguments(_ options: DiffDisplayOptions) -> [String] {
+        var args = defaultArguments
+        args.insert(contentsOf: options.arguments, at: 2)
+        return args
     }
 
-    public func save(to destination: URL) async throws {
+    public func preview(options: DiffDisplayOptions = .init()) async -> [DiffLine] {
+        (try? await Git.diffPreview(arguments(options), in: directory, allowedStatus: allowedStatus)) ?? []
+    }
+
+    public func defaultContext() async -> Int {
+        let value = try? await Git.run(["config", "--int", "--get", "diff.context"], in: directory, readOnly: true)
+        return value.flatMap { Int($0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }.map { max(0, $0) } ?? 3
+    }
+
+    public func save(to destination: URL, options: DiffDisplayOptions = .init()) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try self.write(to: destination) })
+                continuation.resume(with: Result { try self.write(to: destination, options: options) })
             }
         }
     }
 
-    private func write(to destination: URL) throws {
+    private func write(to destination: URL, options: DiffDisplayOptions) throws {
         // Git 直接写入同一卷的临时文件，只有完整成功才替换目标。
         var template = Array(destination.deletingLastPathComponent().appendingPathComponent(".twig-diff.XXXXXX").path.utf8CString)
         let descriptor = mkstemp(&template)
@@ -144,7 +155,7 @@ public struct FileDiffSource: Equatable, Sendable {
         let temporary = String(cString: template)
         defer { unlink(temporary) }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        let process = Git.configuredProcess(arguments, in: directory, readOnly: true)
+        let process = Git.configuredProcess(arguments(options), in: directory, readOnly: true)
         let error = Pipe()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
@@ -170,5 +181,22 @@ public struct FileDiffSource: Equatable, Sendable {
         try output.synchronize()
         try output.close()
         guard rename(temporary, destination.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}
+
+public struct DiffDisplayOptions: Equatable, Sendable {
+    public var ignoreWhitespace: Bool
+    public var context: Int?
+    public var entireFile: Bool
+
+    public init(ignoreWhitespace: Bool = false, context: Int? = nil, entireFile: Bool = false) {
+        self.ignoreWhitespace = ignoreWhitespace
+        self.context = context
+        self.entireFile = entireFile
+    }
+
+    var arguments: [String] {
+        let visible = entireFile ? Int(Int32.max) : context
+        return (ignoreWhitespace ? ["--ignore-all-space"] : []) + (visible.map { ["--unified=\(max(0, $0))"] } ?? [])
     }
 }

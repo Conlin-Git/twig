@@ -9,6 +9,14 @@ final class WorkspaceModel: ObservableObject {
 
     var selected: RepositoryModel? { repositories.first { $0.id == selectedID } }
 
+    func replace(with infos: [RepositoryInfo], selectedPath: String?) {
+        for repository in repositories { repository.isActive = false }
+        repositories = []
+        selectedID = nil
+        add(infos)
+        if let match = repositories.first(where: { $0.directory.path == selectedPath }) { select(match.id) }
+    }
+
     func add(_ infos: [RepositoryInfo]) {
         var firstID: UUID?
         var addedIDs: [UUID] = []

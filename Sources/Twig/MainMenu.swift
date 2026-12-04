@@ -39,6 +39,9 @@ enum MainMenu {
         item(view, "Refresh", #selector(WorkspaceWindowController.refresh(_:)), "r")
         item(view, "Toggle Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control])
 
+        view.addItem(.separator())
+        AppearancePreference.shared.populate(submenu(view, "Appearance"))
+
         let repository = submenu(main, "Repository")
         item(repository, "Fetch…", #selector(WorkspaceWindowController.fetch(_:)), "f", [.command, .shift])
         alternate(repository, "Quick Fetch", #selector(WorkspaceWindowController.quickFetch(_:)), "f")

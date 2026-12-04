@@ -106,12 +106,13 @@ public enum Git {
     public static func run(_ arguments: [String], in directory: URL, input: String? = nil,
                            readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
                            environment extra: [String: String] = [:]) async throws -> GitOutput {
-        try await withCheckedThrowingContinuation { continuation in
+        let activityLog = GitActivityLog.current
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     continuation.resume(returning: try runSync(arguments, in: directory, input: input,
                                                                readOnly: readOnly, allowedStatus: allowedStatus,
-                                                               environment: extra))
+                                                               environment: extra, activityLog: activityLog))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -134,7 +135,8 @@ public enum Git {
 
     public static func runSync(_ arguments: [String], in directory: URL, input: String? = nil,
                                readOnly: Bool = false, allowedStatus: Set<Int32> = [0],
-                               environment extra: [String: String] = [:]) throws -> GitOutput {
+                               environment extra: [String: String] = [:],
+                               activityLog: GitActivityLog? = GitActivityLog.current) throws -> GitOutput {
         let process = configuredProcess(arguments, in: directory, readOnly: readOnly, environment: extra)
         let output = Pipe(), error = Pipe()
         process.standardOutput = output
@@ -159,6 +161,8 @@ public enum Git {
         group.wait()
         process.waitUntilExit()
         let errorText = errorBuffer.string
+        let result = GitOutput(status: process.terminationStatus, data: data, errorText: errorText)
+        activityLog?.append(arguments: arguments, result: result, readOnly: readOnly)
         guard allowedStatus.contains(process.terminationStatus) else {
             let combined = [errorText, String(decoding: data, as: UTF8.self)]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -166,6 +170,6 @@ public enum Git {
                 .joined(separator: "\n")
             throw GitError(command: arguments.first ?? "", status: process.terminationStatus, output: combined)
         }
-        return GitOutput(status: process.terminationStatus, data: data, errorText: errorText)
+        return result
     }
 }

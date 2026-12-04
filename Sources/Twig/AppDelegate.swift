@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var quiet = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        AppearancePreference.shared.restore()
         NSApp.mainMenu = MainMenu.make()
         // 关闭系统原生窗口标签，仓库标签由窗口内的标签栏管理。
         NSWindow.allowsAutomaticWindowTabbing = false

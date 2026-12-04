@@ -3,11 +3,17 @@ import Combine
 import SwiftUI
 import TwigCore
 
-private extension NSToolbarItem.Identifier {
+extension NSToolbarItem.Identifier {
     static let fetch = Self("twig.fetch")
     static let pull = Self("twig.pull")
     static let push = Self("twig.push")
     static let activity = Self("twig.activity")
+    static let quickLaunch = Self("twig.quickLaunch")
+    static let stash = Self("twig.stash")
+    static let branch = Self("twig.branch")
+    static let openIn = Self("twig.openIn")
+    static let actionSpacing = Self("twig.actionSpacing")
+    static let workspaces = Self("twig.workspaces")
 }
 
 /// 一个窗口：左侧整高侧边栏，右侧工具栏 + 仓库标签栏 + 内容。
@@ -16,6 +22,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     private(set) static var all: [WorkspaceWindowController] = []
 
     let workspace = WorkspaceModel()
+    private lazy var workspaceSwitcher = WorkspaceSwitcher(.workspaces, owner: self)
     private var cancellables: Set<AnyCancellable> = []
     private var repoCancellable: AnyCancellable?
 
@@ -36,10 +43,11 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         super.init(window: window)
 
         let split = NSSplitViewController()
-        let sidebarHost = NSHostingController(rootView: SidebarContainer(workspace: workspace) { [weak self] path in
+        let sidebarView = SidebarContainer(workspace: workspace) { [weak self] path in
             guard let self else { return }
             AppDelegate.shared.open(OpenRequest(paths: [path], placement: .currentWindow), into: self)
-        })
+        }
+        let sidebarHost = NSHostingController(rootView: sidebarView)
         sidebarHost.sizingOptions = []
         let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = 220
@@ -65,9 +73,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
         let toolbar = NSToolbar(identifier: "TwigToolbar")
         toolbar.delegate = self
-        toolbar.displayMode = .iconAndLabel
+        toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
-        toolbar.centeredItemIdentifiers = [.activity]
         window.toolbar = toolbar
 
         restoreFrame(window)
@@ -83,7 +90,13 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     private var selected: RepositoryModel? { workspace.selected }
 
     private func bindSelectedRepository() {
-        guard let repo = selected else { window?.title = "Twig"; return }
+        defer { window?.toolbar?.validateVisibleItems() }
+        guard let repo = selected else {
+            repoCancellable = nil
+            window?.representedURL = nil
+            window?.title = "Twig"
+            return
+        }
         window?.title = repo.info.title
         window?.representedURL = repo.directory
         repoCancellable = repo.objectWillChange
@@ -168,6 +181,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func windowWillClose(_ notification: Notification) {
+        workspaceSwitcher.finish()
         Self.all.removeAll { $0 === self }
     }
 
@@ -216,7 +230,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     func add(_ infos: [RepositoryInfo]) {
         workspace.add(infos)
-        Recents.add(infos.map(\.root.path))
+        if !AppDelegate.shared.quiet { Recents.add(infos.map(\.root.path)) }
     }
 
     /// 标签栏 “+” / ⌘T：选择仓库加入当前窗口。
@@ -307,7 +321,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     // MARK: - NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator, .fetch, .pull, .push, .flexibleSpace, .activity, .flexibleSpace]
+        [.sidebarTrackingSeparator, .flexibleSpace, .quickLaunch, .fetch, .pull, .push, .stash, .activity, .branch, .actionSpacing, .openIn, .workspaces, .flexibleSpace]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -317,15 +331,34 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch identifier {
-        case .fetch: return button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch (⇧⌘F)")
-        case .pull: return button(identifier, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)")
-        case .push: return button(identifier, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)")
+        case .quickLaunch:
+            let item = button(identifier, "Quick Launch", NSImage(systemSymbolName: "folder", accessibilityDescription: nil)!, #selector(showQuickLaunch(_:)), "Quick Launch")
+            item.visibilityPriority = .low
+            return ToolbarActionView.toolbarItem(for: item)
+        case .stash, .branch:
+            let action = RepositoryActionToolbarItem(identifier == .stash ? .stash : .branch,
+                                                     identifier: identifier, controller: self)
+            return ToolbarActionView.toolbarItem(for: action)
+        case .actionSpacing:
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            let space = NSView()
+            space.translatesAutoresizingMaskIntoConstraints = false
+            space.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            space.setAccessibilityElement(false)
+            item.view = space
+            item.visibilityPriority = .low
+            return item
+        case .openIn: return ToolbarActionView.toolbarItem(for: OpenInToolbarItem(identifier, workspace: workspace))
+        case .workspaces: return ToolbarActionView.toolbarItem(for: workspaceSwitcher)
+        case .fetch: return ToolbarActionView.toolbarItem(for: button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch (⇧⌘F)"))
+        case .pull: return ToolbarActionView.toolbarItem(for: button(identifier, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)"))
+        case .push: return ToolbarActionView.toolbarItem(for: button(identifier, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)"))
         case .activity:
             let item = NSToolbarItem(itemIdentifier: identifier)
             let host = NSHostingView(rootView: ActivityView(workspace: workspace))
             host.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 300),
-                                         host.heightAnchor.constraint(equalToConstant: 30)])
+            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 214),
+                                         host.heightAnchor.constraint(equalToConstant: 40)])
             item.view = host
             item.label = ""
             item.visibilityPriority = .high

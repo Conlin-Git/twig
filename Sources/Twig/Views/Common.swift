@@ -1,5 +1,6 @@
 import SwiftUI
 import TwigCore
+import UniformTypeIdentifiers
 
 enum Palette {
     static let lanes: [Color] = [
@@ -10,6 +11,29 @@ enum Palette {
     ]
 
     static func lane(_ index: Int) -> Color { lanes[index % lanes.count] }
+
+    // Opaque workspace surfaces keep navigation, file lists and code distinct in either appearance.
+    static let canvas = surface(light: 0xFFFFFF, dark: 0x282828)
+    static let history = surface(light: 0xFFFFFF, dark: 0x24292C)
+    static let files = surface(light: 0xF5F8FA, dark: 0x24292C)
+    static let sidebar = surface(light: 0xEAF1F3, dark: 0x1D2022)
+    static let inactiveSidebar = surface(light: 0xEAF1F3, dark: 0x272C2D)
+    static let chrome = surface(light: 0xEFF4F5, dark: 0x282828)
+    static let detailTabBar = surface(light: 0xEFF4F5, dark: 0x343434)
+    static let repositoryCard = surface(light: 0xF5F8FA, dark: 0x3C3C3C)
+    static let selection = surface(light: 0xCCE5E9, dark: 0x3D3D3D)
+    static let activeTab = surface(light: 0xCCE5E9, dark: 0x4D4D4D)
+    static let diffAddition = surface(light: 0xDDF3E7, dark: 0x3C5C41)
+    static let diffRemoval = surface(light: 0xFCE6E6, dark: 0x633E3D)
+
+    private static func surface(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
 
     static let tag = Color(red: 0.42, green: 0.45, blue: 0.86)
     static let added = Color(red: 0.20, green: 0.62, blue: 0.30)
@@ -215,7 +239,19 @@ struct PaneHeader<Trailing: View>: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
+        .background(Palette.chrome)
+    }
+}
+
+struct CommitFileIcon: View {
+    let name: String
+
+    var body: some View {
+        let suffix = (name as NSString).pathExtension
+        let type = UTType(filenameExtension: suffix) ?? .data
+        Image(nsImage: NSWorkspace.shared.icon(for: type))
+            .resizable().frame(width: 14, height: 14)
+            .accessibilityHidden(true)
     }
 }
 

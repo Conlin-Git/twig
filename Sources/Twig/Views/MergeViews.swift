@@ -40,7 +40,7 @@ struct MergeBanner: View {
         .controlSize(.small)
         .padding(.horizontal, 12)
         .frame(height: 30)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
+        .background(Palette.chrome)
     }
 
     private func title(_ state: RepositoryModel.MergeState?) -> Text {
@@ -156,7 +156,7 @@ struct ConflictView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Palette.canvas)
     }
 
     private var isTextConflict: Bool { file.conflictCode == "UU" || file.conflictCode == "AA" }
@@ -205,7 +205,7 @@ struct ConflictView: View {
         .font(.system(size: 13))
         .padding(12)
         .frame(width: 210)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(Palette.canvas))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? Color.accentColor : Color.primary.opacity(0.5), lineWidth: 1.2))
     }
 }
@@ -431,7 +431,7 @@ struct MergeToolSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Palette.canvas)
     }
 
     nonisolated private static func buildPreview(_ file: ConflictFile, choices: [Int: [ConflictSide]]) async -> [Line] {
@@ -475,7 +475,7 @@ struct MergeToolSheet: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Palette.canvas)
         .task(id: choices) { [choices] in
             let lines = await Self.buildPreview(file, choices: choices)
             if !Task.isCancelled { preview = lines }

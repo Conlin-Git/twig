@@ -4,8 +4,13 @@ import TwigCore
 struct SidebarContainer: View {
     @ObservedObject var workspace: WorkspaceModel
     var onOpen: (String) -> Void = { _ in }
+    @Environment(\.controlActiveState) private var activeState
 
     var body: some View {
+        content.background(activeState == .inactive ? Palette.inactiveSidebar : Palette.sidebar)
+    }
+
+    @ViewBuilder private var content: some View {
         if workspace.repositories.isEmpty {
             RepositoryManagerSidebar(onOpen: onOpen)
         } else {
@@ -42,6 +47,7 @@ struct RepositoryManagerSidebar: View {
             } label: { title("Repositories") }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .environment(\.sidebarRowSize, .small)
         .onAppear { paths = Recents.paths }
     }
@@ -75,6 +81,8 @@ struct RepositoryManagerSidebar: View {
 /// Fork 风格侧边栏：仓库名、Local Changes / All Commits、过滤框、Branches / Remotes 树。
 struct SidebarView: View {
     @ObservedObject var repo: RepositoryModel
+    @State private var searching = false
+    @State private var submodulesExpanded = true
     @State private var branchesExpanded = true
     @State private var remotesExpanded = true
     @State private var tagsExpanded = false
@@ -123,30 +131,60 @@ struct SidebarView: View {
 
             Divider().padding(.top, 10)
 
-            // Fork 的过滤框：高 20pt、12pt 字体、细边框。
-            HStack(spacing: 4) {
-                Image(systemName: "magnifyingglass").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                TextField("Filter", text: $repo.branchFilter)
-                    .textFieldStyle(.plain)
-                if !repo.branchFilter.isEmpty {
-                    Button { repo.branchFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 0) {
+                modeButton("Repository", search: false) { BranchGlyph(size: 14, lineWidth: 1.5) }
+                modeButton("Search Commits", search: true) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 13, weight: .medium))
                 }
             }
-            .font(.system(size: 12))
-            .padding(.horizontal, 6)
-            .frame(height: 20)
-            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.04)))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.25), lineWidth: 1))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 8)
+            .frame(maxWidth: .infinity)
+            Divider()
 
-            refList
+            if searching {
+                HistorySearchSidebar(repo: repo)
+            } else {
+                branchFilter
+                refList
+            }
         }
     }
 
-    /// 与 Fork 一致：选中项是灰色圆角底，文字不反白。
+    private func modeButton<Icon: View>(_ title: String, search: Bool, @ViewBuilder icon: () -> Icon) -> some View {
+        Button { searching = search } label: {
+            icon()
+                .foregroundStyle(searching == search ? Color.accentColor : Color.secondary)
+                .frame(width: 40, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(searching == search ? .isSelected : [])
+        .help(title)
+    }
+
+    private var branchFilter: some View {
+        // Fork 的过滤框：高 20pt、12pt 字体、细边框。
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            TextField("Filter", text: $repo.branchFilter)
+                .textFieldStyle(.plain)
+            if !repo.branchFilter.isEmpty {
+                Button { repo.branchFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 6)
+        .frame(height: 20)
+        .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.25), lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    /// 导航选中态与当前仓库标签使用相同的底色。
     private func navigationRow<Icon: View>(_ title: String, section: RepositoryModel.Section,
                                            @ViewBuilder icon: () -> Icon) -> some View {
         let selected = repo.section == section
@@ -162,7 +200,7 @@ struct SidebarView: View {
             .foregroundStyle(Color.primary)
             .padding(.horizontal, 10)
             .frame(height: 22)
-            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.primary.opacity(0.12) : Color.clear))
+            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Palette.selection : Color.clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -214,8 +252,21 @@ struct SidebarView: View {
                     }
                 } label: { groupTitle("Stashes") }
             }
+            DisclosureGroup(isExpanded: $submodulesExpanded) {
+                ForEach(repo.submodulePaths.filter { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) }, id: \.self) { path in
+                    let folder = repo.directory.appendingPathComponent(path)
+                    Button {
+                        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) else {
+                            repo.failure = .init(title: "Open Submodule", message: "The submodule has not been initialized.")
+                            return
+                        }
+                        AppDelegate.shared.open(OpenRequest(paths: [folder.path], placement: .currentWindow))
+                    } label: { Label(path, systemImage: "shippingbox") }.buttonStyle(.plain)
+                }
+            } label: { groupTitle("Submodules") }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .environment(\.sidebarRowSize, .small)
         .font(.system(size: 13))
         .contextMenu(forSelectionType: String.self) { ids in
@@ -276,7 +327,7 @@ struct SidebarView: View {
         guard repo.sidebarSelection != id else { return }
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
-        if let tag = tag(id) { repo.reveal(sha: tag.sha) }
+        if let tag = tag(id) { repo.reveal(tag) }
     }
 }
 
@@ -489,23 +540,30 @@ private struct BranchRow: View {
     var body: some View {
         let filtered = repo.isFiltered(ref)
         HStack(spacing: 6) {
-            Group {
-                if ref.isHead {
-                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-                } else {
-                    BranchGlyph(size: 13)
+            HStack(spacing: 6) {
+                Group {
+                    if ref.isHead {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+                    } else {
+                        BranchGlyph(size: 13)
+                    }
                 }
+                .foregroundStyle(ref.isHead ? Color.primary : Color.secondary)
+                .frame(width: 18)
+                Text(title)
+                    .fontWeight(ref.isHead ? .bold : .regular)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if ref.ahead > 0 { Text("\(ref.ahead)↑") }
+                if ref.behind > 0 { Text("\(ref.behind)↓") }
+                if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
             }
-            .foregroundStyle(ref.isHead ? Color.primary : Color.secondary)
-            .frame(width: 18)
-            Text(title)
-                .fontWeight(ref.isHead ? .bold : .regular)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 4)
-            if ref.ahead > 0 { Text("\(ref.ahead)↑") }
-            if ref.behind > 0 { Text("\(ref.behind)↓") }
-            if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                repo.sidebarSelection = ref.fullName
+                repo.reveal(ref)
+            })
             // 与 Fork 一致：ahead/behind 保留，悬停时在其后出现过滤按钮；已过滤时一直显示蓝色漏斗。
             if hovering || filtered {
                 Button { repo.toggleFilter(ref) } label: {

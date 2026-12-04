@@ -143,6 +143,7 @@ extension RepositoryModel {
     }
 
     func checkoutDetached(_ target: Target) async {
+        guard !isBusy, !isMerging else { return }
         guard confirm("Checkout '\(target.label)'?",
                       "You will be in 'detached HEAD' state. Commits made there do not belong to any branch.", "Checkout")
         else { return }

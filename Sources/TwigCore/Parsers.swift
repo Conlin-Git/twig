@@ -157,6 +157,13 @@ public struct DiffLine: Identifiable, Hashable, Sendable {
     public var highlight: Range<Int>?
     /// 末尾提示行标记整个预览已截断，界面可同时提供完整导出。
     public var isPreviewLimit = false
+    public internal(set) var tabbedText: String?
+    public internal(set) var hasCarriageReturn = false
+
+    public var visibleWhitespace: String {
+        (tabbedText ?? text).replacingOccurrences(of: " ", with: "·").replacingOccurrences(of: "\t", with: "→   ")
+            + (hasCarriageReturn ? "␍" : "")
+    }
 }
 
 public enum DiffParser {
@@ -181,10 +188,6 @@ public enum DiffParser {
             if token.hasPrefix("+"), new == 0 { new = Int(token.dropFirst().split(separator: ",").first ?? "") ?? 0 }
         }
         return (old, new)
-    }
-
-    static func expandTabs(_ text: String) -> String {
-        text.contains("\t") ? text.replacingOccurrences(of: "\t", with: "    ") : text
     }
 
     /// 同等数量的删除行紧跟新增行时逐行配对，标出公共前后缀之外的差异部分。
@@ -260,7 +263,8 @@ struct DiffPreviewParser {
 
     private mutating func flushLine() {
         guard lines.count < DiffParser.lineLimit else { truncated = true; return }
-        if partial.last == 13 { partial.removeLast() }
+        let carriageReturn = partial.last == 13 && !clippedLine
+        if carriageReturn { partial.removeLast() }
         // 字节上限可能截在多字节字符中间，只保留其前完整的 UTF-8 内容。
         if clippedLine, let lead = partial.lastIndex(where: { $0 & 0xc0 != 0x80 }) {
             let byte = partial[lead]
@@ -294,12 +298,22 @@ struct DiffPreviewParser {
             lines.append(DiffLine(id: lines.count, kind: .meta, oldNumber: nil, newNumber: nil, text: line))
             return
         }
+        let bytes = line.utf8
+        let raw = String(decoding: bytes.dropFirst(combined ? 2 : 1), as: UTF8.self)
+        let hasTabs = raw.utf8.contains(9)
+        let body = hasTabs ? raw.replacingOccurrences(of: "\t", with: "    ") : raw
+        let count = lines.count
+        defer {
+            if lines.count > count {
+                if hasTabs { lines[count].tabbedText = raw }
+                lines[count].hasCarriageReturn = carriageReturn
+            }
+        }
         if combined {
-            let marks = line.prefix(2)
-            let body = DiffParser.expandTabs(String(line.dropFirst(min(2, line.count))))
-            if marks.contains("-") {
+            let marks = bytes.prefix(2)
+            if marks.contains(45) {
                 lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: nil, newNumber: nil, text: body))
-            } else if marks.contains("+") {
+            } else if marks.contains(43) {
                 lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
                 newLine += 1
             } else {
@@ -308,19 +322,18 @@ struct DiffPreviewParser {
             }
             return
         }
-        guard let marker = line.first else {
+        guard let marker = bytes.first else {
             // 末尾空行
             return
         }
-        let body = DiffParser.expandTabs(String(line.dropFirst()))
         switch marker {
-        case "+":
+        case 43:
             lines.append(DiffLine(id: lines.count, kind: .added, oldNumber: nil, newNumber: newLine, text: body))
             newLine += 1
-        case "-":
+        case 45:
             lines.append(DiffLine(id: lines.count, kind: .removed, oldNumber: oldLine, newNumber: nil, text: body))
             oldLine += 1
-        case " ":
+        case 32:
             lines.append(DiffLine(id: lines.count, kind: .context, oldNumber: oldLine, newNumber: newLine, text: body))
             oldLine += 1
             newLine += 1

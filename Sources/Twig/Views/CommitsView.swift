@@ -6,17 +6,27 @@ struct CommitsView: View {
     @ObservedObject var repo: RepositoryModel
 
     var body: some View {
-        VSplitView {
+        if repo.detailsCollapsed {
             VStack(spacing: 0) {
-                if !repo.filteredRefs.isEmpty {
-                    FilterBar(repo: repo)
-                    Divider()
-                }
-                CommitListView(repo: repo)
+                history
+                Divider()
+                CommitDetailView(repo: repo).frame(height: 30)
             }
-            .frame(minHeight: 140, idealHeight: 330)
-            CommitDetailView(repo: repo)
-                .frame(minHeight: 200, idealHeight: 420)
+        } else {
+            VSplitView {
+                history.frame(minHeight: 140, idealHeight: 330)
+                CommitDetailView(repo: repo).frame(minHeight: 140, idealHeight: 420)
+            }
+        }
+    }
+
+    private var history: some View {
+        VStack(spacing: 0) {
+            if !repo.filteredRefs.isEmpty {
+                FilterBar(repo: repo)
+                Divider()
+            }
+            CommitListView(repo: repo)
         }
     }
 }
@@ -39,7 +49,7 @@ private struct FilterBar: View {
         .font(.system(size: 13))
         .padding(.horizontal, 12)
         .frame(height: 30)
-        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
+        .background(Palette.chrome)
     }
 }
 
@@ -55,48 +65,57 @@ struct CommitListView: View {
         let graphColumns = min(repo.graphWidth, CommitGraph.displayColumns)
         let graphWidth = CGFloat(graphColumns) * laneWidth + 12
         let remotes = Set(repo.remotes)
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(zip(repo.commits.indices, repo.commits)), id: \.1.sha) { index, commit in
-                        CommitRow(commit: commit,
-                                  row: index < repo.graph.count ? repo.graph[index] : nil,
-                                  graphWidth: graphWidth,
-                                  maxColumns: graphColumns,
-                                  selected: commit.sha == repo.selectedCommitSHA,
-                                  collapsed: repo.isCollapsed(commit),
-                                  onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
-                                  isHead: commit.sha == repo.headSHA,
-                                  emphasized: focused,
-                                  remotes: remotes,
-                                  onToggleCollapse: { repo.toggleCollapse(commit) })
-                            .id(commit.sha)
-                            .onTapGesture {
-                                repo.selectedCommitSHA = commit.sha
-                                focused = true
-                            }
-                            .contextMenu { CommitMenu(repo: repo, commit: commit) }
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView([.horizontal, .vertical]) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(zip(repo.commits.indices, repo.commits)), id: \.1.sha) { index, commit in
+                            CommitRow(commit: commit,
+                                      row: index < repo.graph.count ? repo.graph[index] : nil,
+                                      graphWidth: graphWidth,
+                                      maxColumns: graphColumns,
+                                      selected: commit.sha == repo.selectedCommitSHA,
+                                      collapsed: repo.isCollapsed(commit),
+                                      onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
+                                      isHead: commit.sha == repo.headSHA,
+                                      emphasized: focused,
+                                      remotes: remotes,
+                                      onToggleCollapse: { repo.toggleCollapse(commit) })
+                                .id(commit.sha)
+                                .onTapGesture {
+                                    repo.selectHistoryRow(commit.sha)
+                                    focused = true
+                                }
+                                .highPriorityGesture(TapGesture(count: 2).onEnded {
+                                    repo.selectHistoryRow(commit.sha)
+                                    focused = true
+                                    Task { await repo.checkoutDetached(repo.target(commit)) }
+                                })
+                                .contextMenu { CommitMenu(repo: repo, commit: commit) }
+                        }
                     }
+                    .frame(width: max(viewport.size.width, 760))
+                    .background(OverlayScrollStyle())
                 }
-            }
-            .background(Color(nsColor: .textBackgroundColor))
-            .focusable()
-            .focused($focused)
-            .focusEffectDisabled()
-            .onCopyCommand {
-                guard let sha = repo.selectedCommitSHA else { return [] }
-                return [NSItemProvider(object: sha as NSString)]
-            }
-            .onKeyPress(.downArrow) { move(1, proxy); return .handled }
-            .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
-            .onChange(of: repo.scrollTarget) { _, target in
-                guard let target else { return }
-                withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .center) }
-                repo.scrollTarget = nil
-            }
-            .overlay {
-                if repo.commits.isEmpty {
-                    Text(repo.loaded ? "No commits yet" : "Loading…").foregroundStyle(.secondary)
+                .background(Palette.history)
+                .focusable()
+                .focused($focused)
+                .focusEffectDisabled()
+                .onCopyCommand {
+                    guard let sha = repo.selectedCommitSHA else { return [] }
+                    return [NSItemProvider(object: sha as NSString)]
+                }
+                .onKeyPress(.downArrow) { move(1, proxy); return .handled }
+                .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
+                .onChange(of: repo.scrollTarget, initial: true) { _, target in
+                    guard let target else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .center) }
+                    repo.scrollTarget = nil
+                }
+                .overlay {
+                    if repo.commits.isEmpty {
+                        Text(repo.loaded ? "No commits yet" : "Loading…").foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -105,7 +124,7 @@ struct CommitListView: View {
     private func move(_ offset: Int, _ proxy: ScrollViewProxy) {
         guard let index = repo.commits.firstIndex(where: { $0.sha == repo.selectedCommitSHA }) else { return }
         let next = min(max(index + offset, 0), repo.commits.count - 1)
-        repo.selectedCommitSHA = repo.commits[next].sha
+        repo.selectHistoryRow(repo.commits[next].sha)
         proxy.scrollTo(repo.commits[next].sha)
     }
 }
@@ -210,7 +229,7 @@ private struct CommitRow: View {
         .background {
             if selected {
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(emphasized ? Color.accentColor : Color.primary.opacity(0.12))
+                    .fill(emphasized ? Color.accentColor : Palette.selection)
                     .padding(.horizontal, 5)
             }
         }
@@ -296,7 +315,7 @@ private struct GraphCell: View {
             if isMerge {
                 let radius: CGFloat = 6
                 let circle = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
-                context.fill(circle, with: .color(Color(nsColor: .textBackgroundColor)))
+                context.fill(circle, with: .color(Palette.history))
                 context.stroke(circle, with: .color(color), lineWidth: Self.lineWidth + 0.2)
                 var chevron = Path()
                 if collapsed {
@@ -320,88 +339,96 @@ private struct GraphCell: View {
 
 struct CommitDetailView: View {
     @ObservedObject var repo: RepositoryModel
-    @State private var tab = Tab.changes
-
-    enum Tab { case commit, changes }
+    var separate = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 tabButton("Commit", .commit)
                 tabButton("Changes", .changes)
+                tabButton("File Tree", .tree)
                 Spacer()
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(Color(nsColor: .underPageBackgroundColor).opacity(0.5))
-            Divider()
-            if let detail = repo.commitDetail {
-                switch tab {
-                case .commit: CommitInfoView(detail: detail)
-                case .changes: changes(detail)
+                if !separate {
+                    Button {
+                        if let commit = repo.selectedCommit { CommitDetailWindow.show(commit, from: repo) }
+                    } label: { Image(systemName: "arrow.up.forward.square").frame(width: 22, height: 22) }
+                        .disabled(repo.selectedCommit == nil)
+                        .help("Open in new window")
+                        .accessibilityLabel("Open in new window")
+                    Divider().frame(height: 15).padding(.horizontal, 3)
+                    Button { repo.detailsCollapsed.toggle() } label: {
+                        Image(systemName: "rectangle.bottomthird.inset.filled").frame(width: 22, height: 22)
+                    }
+                    .help(repo.detailsCollapsed ? "Show commit details" : "Hide commit details")
+                    .accessibilityLabel(repo.detailsCollapsed ? "Show commit details" : "Hide commit details")
                 }
-            } else {
-                Text("No commit selected")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .foregroundStyle(.secondary)
+            .background(Palette.detailTabBar)
+            if !repo.detailsCollapsed {
+                Divider()
+                if let detail = repo.commitDetail, detail.commit.sha == repo.selectedCommitSHA {
+                    if repo.detailMode == .commit {
+                        CommitInfoView(detail: detail)
+                    } else {
+                        summary(detail.commit)
+                        Divider()
+                        if repo.detailMode == .tree {
+                            CommitTreeView(commit: detail.commit.sha, repo: repo).id(detail.commit.sha)
+                        } else { changes(detail) }
+                    }
+                } else if repo.selectedCommitSHA != nil {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text("No commit selected").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
     }
 
-    private func tabButton(_ title: String, _ value: Tab) -> some View {
-        Button { tab = value } label: {
+    private func tabButton(_ title: String, _ value: RepositoryModel.DetailMode) -> some View {
+        Button { repo.detailMode = value; repo.detailsCollapsed = false } label: {
             Text(title)
-                .font(.system(size: 13, weight: tab == value ? .semibold : .regular))
-                .foregroundStyle(tab == value ? .primary : .secondary)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(repo.detailMode == value ? .primary : .secondary)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(tab == value ? Color.primary.opacity(0.1) : .clear))
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 5).fill(repo.detailMode == value ? Color.primary.opacity(0.12) : .clear))
         }
-        .buttonStyle(.plain)
+    }
+
+    private func summary(_ commit: Commit) -> some View {
+        HStack(spacing: 8) {
+            Avatar(name: commit.author, email: commit.email, size: 18)
+            Text(commit.author)
+            Text(commit.shortSHA).foregroundStyle(.secondary)
+            Text(Formatters.commitDate(commit.date)).foregroundStyle(.secondary)
+            Text(commit.subject).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .lineLimit(1)
+        .font(.system(size: 13))
+        .padding(.horizontal, 16)
+        .frame(height: 27)
+        .background(Palette.chrome)
     }
 
     private func changes(_ detail: RepositoryModel.CommitDetail) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Avatar(name: detail.commit.author, email: detail.commit.email, size: 18)
-                Text(detail.commit.author)
-                Text(detail.commit.shortSHA).foregroundStyle(.secondary)
-                Text(Formatters.commitDate(detail.commit.date)).foregroundStyle(.secondary)
-                Text(detail.commit.subject).lineLimit(1)
-                Spacer()
-            }
-            .font(.system(size: 13))
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            Divider()
-            HSplitView {
-                List(selection: $repo.selectedCommitFileID) {
-                    ForEach(detail.rows) { row in
-                        FileTreeRowView(row: row, collapsed: isCollapsed(row)) { toggle(row) }.tag(row.id)
-                            .listRowSeparator(.hidden)
-                    }
-                }
-                .listStyle(.plain)
-                .frame(minWidth: 220, idealWidth: 320, maxWidth: 440)
-                VStack(spacing: 0) {
-                    DiffHeader(file: detail.files.first { $0.id == repo.selectedCommitFileID })
-                    Divider()
-                    DiffView(lines: repo.commitFileDiff, source: detail.commit.sha == repo.selectedCommitSHA ? repo.commitDiffSource : nil, placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
-                        .id(repo.selectedCommitFileID)
-                }
-                .frame(minWidth: 320, maxWidth: .infinity)
-            }
+        HSplitView {
+            CommitChangedFiles(repo: repo, detail: detail)
+                .id(detail.commit.sha)
+                .frame(minWidth: 150, idealWidth: 320)
+            DiffView(lines: repo.commitFileDiff, source: repo.commitDiffSource,
+                     toolbarFile: detail.files.first { $0.id == repo.selectedCommitFileID },
+                     placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
+                .id(repo.selectedCommitFileID)
+                .frame(minWidth: 290, maxWidth: .infinity)
         }
     }
 
-    private func isCollapsed(_ row: FileTreeRow) -> Bool {
-        if case .folder(let path) = row.kind { return repo.collapsedCommitFolders.contains(path) }
-        return false
-    }
-
-    private func toggle(_ row: FileTreeRow) {
-        if case .folder(let path) = row.kind { repo.toggleCommitFolder(path) }
-    }
 }
 
 /// Commit 页：与 Fork 一致，左侧为右对齐的大写小标签，右侧为内容，提交说明在分隔线下方。

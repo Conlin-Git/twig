@@ -579,15 +579,22 @@ struct SaveStashSheet: View {
     @ObservedObject var repo: RepositoryModel
     /// 为空时储藏全部改动。
     let files: [FileChange]
+    var snapshot = false
     @State private var message = ""
     @State private var stageNewFiles = true
 
     var body: some View {
-        SheetFrame(title: "Save stash", subtitle: files.isEmpty ? "Save your local changes to a new stash"
-                       : "Save \(files.count) selected file\(files.count == 1 ? "" : "s") to a new stash",
-                   actionTitle: "Save Stash", actionDisabled: repo.status.isEmpty) {
+        SheetFrame(title: snapshot ? "Save snapshot" : "Save stash", subtitle: snapshot
+                   ? "Save your local changes to a new stash, but keep them in the working directory"
+                   : files.isEmpty ? "Save your local changes to a new stash"
+                   : "Save \(files.count) selected file\(files.count == 1 ? "" : "s") to a new stash",
+                   actionTitle: snapshot ? "Save Snapshot" : "Save Stash",
+                   actionDisabled: repo.status.isEmpty || (snapshot && !stageNewFiles && repo.status.all.allSatisfy { $0.kind == .untracked })) {
             let text = message, stage = stageNewFiles
-            Task { await repo.saveStash(message: text, files: files, stageNewFiles: stage) }
+            Task {
+                if snapshot { await repo.saveSnapshot(message: text, stageNewFiles: stage) }
+                else { await repo.saveStash(message: text, files: files, stageNewFiles: stage) }
+            }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Message") {
@@ -602,6 +609,27 @@ struct SaveStashSheet: View {
                 }
             }
         }
+    }
+}
+
+struct LeanSettingsSheet: View {
+    @ObservedObject var repo: RepositoryModel
+    @State private var mainBranch = ""
+
+    var body: some View {
+        SheetFrame(title: "Lean Branching", subtitle: repo.directory.lastPathComponent, actionTitle: "Save",
+                   actionDisabled: !repo.localBranches.contains { $0.name == mainBranch }) {
+            repo.setLeanMainBranch(mainBranch)
+        } content: {
+            Grid(alignment: .leading) {
+                FieldRow(label: "Main Branch") {
+                    Picker("Main Branch", selection: $mainBranch) {
+                        ForEach(repo.localBranches) { branch in Text(branch.name).tag(branch.name) }
+                    }.labelsHidden()
+                }
+            }
+        }
+        .onAppear { mainBranch = repo.leanMainBranch?.name ?? "" }
     }
 }
 
