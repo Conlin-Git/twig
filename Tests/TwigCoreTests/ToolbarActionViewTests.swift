@@ -55,6 +55,57 @@ final class ToolbarActionViewTests: XCTestCase {
         XCTAssertEqual(actions.presses, 3)
     }
 
+    func testDisabledFetchIconStaysLegibleAfterAppearanceAndAvailabilityChanges() async throws {
+        _ = NSApplication.shared
+        let actions = Actions()
+        let source = NSToolbarItem(itemIdentifier: .fetch)
+        source.label = "Fetch"
+        source.image = ToolbarIcons.fetch
+        source.target = actions
+        source.action = #selector(Actions.receiveAction(_:))
+        let item = ToolbarActionView.toolbarItem(for: source)
+        let view = try XCTUnwrap(item.view)
+        let window = NSWindow(contentRect: NSRect(x: -11000, y: -10000, width: 48, height: 42),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        window.orderBack(nil)
+        view.layoutSubtreeIfNeeded()
+        let button = try XCTUnwrap(view.subviews.compactMap { $0 as? NSButton }.first)
+        for name in [NSAppearance.Name.darkAqua, .aqua] {
+            window.appearance = NSAppearance(named: name)
+            actions.enabled = false
+            item.validate()
+            await Task.yield()
+            window.displayIfNeeded()
+            let glyph = try XCTUnwrap(view.subviews.first { !($0 is NSControl) })
+            let rep = try XCTUnwrap(glyph.bitmapImageRepForCachingDisplay(in: glyph.bounds))
+            glyph.effectiveAppearance.performAsCurrentDrawingAppearance {
+                glyph.cacheDisplay(in: glyph.bounds, to: rep)
+            }
+            // Read the rendered bitmap in sRGB so the test is independent of the display profile.
+            let bitmap = try XCTUnwrap(rep.cgImage)
+            let width = bitmap.width, height = bitmap.height
+            var rgba = [UInt8](repeating: 0, count: width * height * 4)
+            let ink = try rgba.withUnsafeMutableBytes { bytes -> Int in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: width, height: height,
+                                                      bitsPerComponent: 8, bytesPerRow: width * 4,
+                                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(bitmap, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return stride(from: 0, to: bytes.count, by: 4).filter { i in
+                    bytes[i + 3] == 255 && (name == .darkAqua ? bytes[i] > 140 : bytes[i] < 123)
+                }.count
+            }
+            XCTAssertGreaterThan(ink, 5, "Disabled Fetch icon is too faint in \(name)")
+            XCTAssertFalse(button.isEnabled)
+            actions.enabled = true
+            item.validate()
+            XCTAssertTrue(button.isEnabled)
+        }
+    }
+
     func testMenuOnlyAndSplitControlsOpenOriginalMenusAndTrackLabel() throws {
         _ = NSApplication.shared
         let actions = Actions()

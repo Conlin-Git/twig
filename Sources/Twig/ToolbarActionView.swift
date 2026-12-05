@@ -55,9 +55,16 @@ final class ToolbarActionView: NSView {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(srgbRed: 0.914, green: 0.914, blue: 0.914, alpha: 1) : .labelColor
     }
+    // An opaque tint keeps inactive glyphs readable on a material-backed title bar.
+    fileprivate static let disabledColor = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let level: CGFloat = dark ? 0.63 : 0.44
+        return NSColor(srgbRed: level, green: level, blue: level, alpha: 1)
+    }
     private static let captionColor = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.643, green: 0.643, blue: 0.643, alpha: 1) : .secondaryLabelColor
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let level: CGFloat = dark ? 0.75 : 0.32
+        return NSColor(srgbRed: level, green: level, blue: level, alpha: 1)
     }
 
     fileprivate func refresh() {
@@ -65,8 +72,8 @@ final class ToolbarActionView: NSView {
         caption.stringValue = title
         icon.image = source.image
         let enabled = source.isEnabled
-        icon.tint = enabled ? Self.glyphColor : .disabledControlTextColor
-        caption.textColor = enabled ? Self.captionColor : .disabledControlTextColor
+        icon.tint = enabled ? Self.glyphColor : Self.disabledColor
+        caption.textColor = enabled ? Self.captionColor : Self.disabledColor
         primary.isEnabled = enabled
         primary.setAccessibilityLabel(title)
         primary.toolTip = source.toolTip
@@ -91,7 +98,7 @@ final class ToolbarActionView: NSView {
         icon.frame = NSRect(x: round(iconCenter - side / 2), y: round(14 - side / 2), width: side, height: side)
         primary.frame = bounds
         if let disclosure {
-            disclosure.frame = NSRect(x: round(center + 5), y: 1, width: 15, height: 24)
+            disclosure.frame = NSRect(x: round(center + 5), y: 1, width: 18, height: 24)
         }
     }
 
@@ -109,6 +116,11 @@ final class ToolbarActionView: NSView {
 private final class ToolbarGlyphView: NSView {
     var image: NSImage? { didSet { needsDisplay = true } }
     var tint: NSColor = .labelColor { didSet { needsDisplay = true } }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let image, image.size.width > 0, image.size.height > 0,
@@ -237,14 +249,15 @@ private final class ToolbarButton: NSButton {
         path.line(to: NSPoint(x: 1, y: bounds.midY + 10))
         path.stroke()
         path.removeAllPoints()
-        let color: NSColor = isEnabled ? ToolbarActionView.glyphColor : .disabledControlTextColor
+        let color: NSColor = isEnabled ? ToolbarActionView.glyphColor : ToolbarActionView.disabledColor
         color.setStroke()
         let y = bounds.midY
         let sign: CGFloat = isFlipped ? 1 : -1
-        path.move(to: NSPoint(x: 4, y: y - sign * 2))
-        path.line(to: NSPoint(x: 8, y: y + sign * 2))
-        path.line(to: NSPoint(x: 12, y: y - sign * 2))
-        path.lineWidth = 1.5
+        let center = bounds.midX + 1
+        path.move(to: NSPoint(x: center - 2.5, y: y - sign * 1.25))
+        path.line(to: NSPoint(x: center, y: y + sign * 1.25))
+        path.line(to: NSPoint(x: center + 2.5, y: y - sign * 1.25))
+        path.lineWidth = 1.35
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
         path.stroke()

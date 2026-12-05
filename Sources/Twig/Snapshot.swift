@@ -11,6 +11,10 @@ enum Snapshot {
         guard let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count else { return false }
         let output = arguments[index + 1]
         arguments.removeSubrange(index...(index + 1))
+        // UserDefaults consumes this launch override; its value is not a repository path.
+        if let appearance = arguments.firstIndex(of: "-TwigAppearance"), appearance + 1 < arguments.count {
+            arguments.removeSubrange(appearance...(appearance + 1))
+        }
         let commits = arguments.contains("--commits")
         var select: String?
         if let selectIndex = arguments.firstIndex(of: "--select"), selectIndex + 1 < arguments.count {

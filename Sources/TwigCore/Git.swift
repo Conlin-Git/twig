@@ -47,7 +47,8 @@ public enum ShellEnvironment {
         var env = ProcessInfo.processInfo.environment
         let fallback = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         if let path = loginShellPath() {
-            env["PATH"] = path
+            let existing = Set(path.components(separatedBy: ":"))
+            env["PATH"] = ([path] + fallback.filter { !existing.contains($0) }).joined(separator: ":")
         } else {
             env["PATH"] = (fallback + [env["PATH"] ?? ""]).filter { !$0.isEmpty }.joined(separator: ":")
         }
@@ -124,7 +125,9 @@ public enum Git {
                                   readOnly: Bool, environment extra: [String: String] = [:]) -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["-c", "core.quotepath=false", "-c", "color.ui=false"] + arguments
+        let usesRemote = arguments.first.map { ["clone", "fetch", "pull", "push", "ls-remote", "submodule", "lfs"].contains($0) } ?? false
+        let credentialConfig = usesRemote ? HostingAccount.gitConfiguration(for: HostingAccount.saved) : []
+        process.arguments = ["-c", "core.quotepath=false", "-c", "color.ui=false"] + credentialConfig + arguments
         process.currentDirectoryURL = directory
         var environment = ShellEnvironment.shared
         if readOnly { environment["GIT_OPTIONAL_LOCKS"] = "0" }

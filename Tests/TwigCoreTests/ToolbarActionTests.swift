@@ -48,6 +48,23 @@ final class ToolbarActionTests: XCTestCase {
             XCTAssertTrue(item.isEnabled)
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
         }
+        let menus = MainMenu.make()
+        let view = try XCTUnwrap(menus.item(withTitle: "View")?.submenu)
+        let insights = try XCTUnwrap(view.item(withTitle: "Repository Insights")?.submenu)
+        let stats = try XCTUnwrap(insights.item(withTitle: "Repository Statistics…"))
+        XCTAssertTrue(controller.validateMenuItem(stats))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(stats.action), to: controller, from: stats))
+        let inspector = try XCTUnwrap(NSApp.windows.first { $0.title == "Repository Statistics — " + repo.info.title })
+        XCTAssertNotNil(inspector.contentViewController)
+        inspector.close()
+        let maintenance = try XCTUnwrap(menus.item(withTitle: "Repository")?.submenu)
+        for tool in RepositoryTool.allCases {
+            let item = try XCTUnwrap(maintenance.item(withTitle: tool.title + "…"))
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: controller, from: item))
+            guard case .repositoryTool(let selected) = repo.sheet else { return XCTFail("Missing tool sheet") }
+            XCTAssertEqual(selected, tool)
+        }
+        repo.sheet = nil
         for item in [stash, branch] { item.validate(); XCTAssertTrue(item.showsIndicator); XCTAssertTrue(item.isEnabled) }
         XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(stash.action), to: stash.target, from: stash))
         XCTAssertEqual(repo.sheet?.id, "stash:")

@@ -89,7 +89,7 @@ public enum RefParser {
 public enum LogParser {
     public static let format = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b"
 
-    public static func parse(_ data: Data, remotes: Set<String>) -> [Commit] {
+    public static func parse(_ data: Data, remotes: Set<String>, hiding hidden: Set<String> = []) -> [Commit] {
         nulFields(data).compactMap { record -> Commit? in
             let fields = record.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1f}")
             guard fields.count >= 7, !fields[0].isEmpty else { return nil }
@@ -98,7 +98,13 @@ public enum LogParser {
                           author: fields[2],
                           email: fields[3],
                           date: Date(timeIntervalSince1970: TimeInterval(fields[4]) ?? 0),
-                          refs: refLabels(fields[5], remotes: remotes),
+                          refs: refLabels(fields[5], remotes: remotes).filter { label in
+                              switch label.kind {
+                              case .head, .local: !hidden.contains("refs/heads/" + label.name)
+                              case .remote: !hidden.contains("refs/remotes/" + label.name)
+                              case .tag: !hidden.contains("refs/tags/" + label.name)
+                              }
+                          },
                           subject: fields[6],
                           hasBody: fields.count > 7 && !fields[7...].joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }

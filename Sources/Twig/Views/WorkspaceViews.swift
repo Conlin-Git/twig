@@ -15,30 +15,22 @@ struct WorkspaceContentView: View {
             if let repo = workspace.selected {
                 RepositoryContentView(repo: repo).id(repo.id)
             } else {
-                // Fork 的空状态：一个 “Repository Manager” 标签 + 居中的灰色标志。
-                HStack(spacing: 6) {
-                    Text("Repository Manager")
-                        .font(.system(size: 12))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 26)
-                        .background(Capsule().fill(Palette.selection))
-                        .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 1))
+                VStack(alignment: .leading, spacing: 16) {
+                    TwigLogo(size: 54)
+                    Text("Repository Manager").font(.title2.weight(.semibold))
                     Button(action: onAddRepository) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13))
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.primary.opacity(0.08)))
+                        Label("Open Local Repository…", systemImage: "folder")
                     }
-                    .buttonStyle(.plain)
-                    .help("Open repository (⌘O)")
+                    .buttonStyle(.borderedProminent)
+                    HStack(spacing: 10) {
+                        Button("New Repository…") { AppDelegate.shared.createRepository(nil) }
+                        Button("Clone Repository…") { AppDelegate.shared.cloneRepository(nil) }
+                    }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.canvas)
                 .tabDropTarget(workspace, shape: Rectangle())
-                Divider()
-                TwigLogo(size: 112)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Palette.canvas)
             }
         }
         .background(Palette.chrome)
@@ -57,11 +49,14 @@ struct RepositoryContentView: View {
             switch repo.section {
             case .changes: ChangesView(repo: repo)
             case .commits: CommitsView(repo: repo)
+            case .stash(let sha): StashContentsView(repo: repo, sha: sha).id(sha)
             }
         }
         .sheet(item: $repo.sheet) { sheet in
             switch sheet {
             case .push: PushSheet(repo: repo)
+            case .repositoryTool(let tool): RepositoryToolsView(repo: repo, tool: tool)
+            case .tagDetails(let tag): TagDetailsView(tag: tag, directory: repo.directory)
             case .pull: PullSheet(repo: repo)
             case .fetch: FetchSheet(repo: repo)
             case .pushBranch(let ref): PushSheet(repo: repo, initialBranch: ref.name)
@@ -73,10 +68,16 @@ struct RepositoryContentView: View {
             case .newTag(let target): NewTagSheet(repo: repo, target: target)
             case .rebase(let target): RebaseSheet(repo: repo, target: target)
             case .interactiveRebase(let target): InteractiveRebaseSheet(repo: repo, base: target)
+            case .editCommit(let base, let sha, let action):
+                InteractiveRebaseSheet(repo: repo, base: base, preset: (sha, action))
             case .reset(let commit): ResetSheet(repo: repo, commit: commit)
             case .cherryPick(let commit): CherryPickSheet(repo: repo, commit: commit, revert: false)
             case .revert(let commit): CherryPickSheet(repo: repo, commit: commit, revert: true)
             case .compare(let commit): CompareSheet(repo: repo, commit: commit)
+            case .compareRevisions(let target): RevisionComparisonSheet(repo: repo, target: target)
+            case .reflog: ReflogSheet(repo: repo)
+            case .fileHistory(let path, let revision, let blame):
+                FileHistorySheet(repo: repo, path: path, revision: revision, blame: blame)
             case .renameBranch(let ref): RenameBranchSheet(repo: repo, ref: ref)
             case .deleteBranch(let ref): DeleteBranchSheet(repo: repo, ref: ref)
             case .deleteTag(let tag): DeleteTagSheet(repo: repo, tag: tag)
@@ -253,7 +254,10 @@ private struct ActivityContent: View {
                         HStack(spacing: 3) {
                             BranchGlyph(size: 11, lineWidth: 1)
                             Text(branchTitle).lineLimit(1).truncationMode(.tail)
-                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 7, weight: .semibold))
+                                .padding(.leading, 6)
+                                .fixedSize()
                         }
                         .contentShape(Rectangle())
                     }

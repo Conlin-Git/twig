@@ -89,7 +89,7 @@ extension WorkspaceWindowController {
         }
         for group in ["File", "View", "Repository"] {
             for item in NSApp.mainMenu?.item(withTitle: group)?.submenu?.items ?? [] {
-                guard let action = item.action, !item.isAlternate,
+                guard let action = item.action, action != #selector(showQuickLaunch(_:)), !item.isAlternate,
                       let target = NSApp.target(forAction: action, to: item.target, from: item),
                       (target as? NSMenuItemValidation)?.validateMenuItem(item) != false else { continue }
                 choices.append(.init(id: group + "/" + item.title, name: item.title, detail: group) {

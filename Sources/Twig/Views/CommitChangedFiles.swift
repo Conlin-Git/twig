@@ -17,6 +17,12 @@ struct CommitChangedFiles: View {
     @State private var showsFilter = false
     @FocusState private var filterFocused: Bool
     @State private var quickLook: FileChange?
+    @State private var historyRequest: HistoryRequest?
+    private struct HistoryRequest: Identifiable {
+        let id = UUID()
+        let path, revision: String
+        let blame: Bool
+    }
     @State private var sortOrder = [KeyPathComparator(\FileChange.fileName)]
     @State private var prepared: (request: Request, rows: [FileTreeRow], files: [FileChange])?
 
@@ -99,8 +105,11 @@ struct CommitChangedFiles: View {
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             if !Task.isCancelled { prepared = (key, result.0, result.1) }
         }
+        .sheet(item: $historyRequest) { request in
+            FileHistorySheet(repo: repo, path: request.path, revision: request.revision, blame: request.blame)
+        }
         .sheet(item: $quickLook) { file in
-            CommitDiffQuickLook(source: FileDiffSource(file, scope: .commit(detail.commit.sha), in: repo.directory))
+            FileDiffQuickLook(source: FileDiffSource(file, scope: .commit(detail.commit.sha), in: repo.directory))
         }
     }
 
@@ -121,6 +130,9 @@ struct CommitChangedFiles: View {
                 }
                 .width(min: 60, ideal: 80)
             }
+            .contextMenu(forSelectionType: String.self) { ids in
+                if ids.count == 1, let file = detail.files.first(where: { ids.contains($0.id) }) { historyMenu(file) }
+            }
             .tableStyle(.inset(alternatesRowBackgrounds: false))
             .scrollContentBackground(.hidden)
             .background(Palette.files)
@@ -132,6 +144,7 @@ struct CommitChangedFiles: View {
                         if case .folder(let path) = row.kind, filter.isEmpty { repo.toggleCommitFolder(path) }
                     }
                     .tag(row.id).listRowSeparator(.hidden)
+                    .contextMenu { if case .file(let file) = row.kind { historyMenu(file) } }
                 }
             }
             .listStyle(.inset)
@@ -141,13 +154,19 @@ struct CommitChangedFiles: View {
         }
     }
 
+    @ViewBuilder private func historyMenu(_ file: FileChange) -> some View {
+        Button("File History…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: false) }
+        Button("Blame / Timeline…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: true) }
+            .disabled(file.kind == .deleted)
+    }
+
     private func collapsed(_ row: FileTreeRow) -> Bool {
         if case .folder(let path) = row.kind, filter.isEmpty { return repo.collapsedCommitFolders.contains(path) }
         return false
     }
 }
 
-private struct CommitDiffQuickLook: View {
+struct FileDiffQuickLook: View {
     let source: FileDiffSource
     @Environment(\.dismiss) private var dismiss
     @State private var lines: [DiffLine]?

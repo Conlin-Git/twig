@@ -270,6 +270,27 @@ extension RepositoryModel {
 
     func copySHA(_ commit: Commit) { copy(commit.sha) }
 
+    func prepareCommitEdit(_ commit: Commit, parent: String, action: RebaseAction) async {
+        do {
+            let sha: String
+            if action.combinesWithPrevious {
+                sha = try await Git.run(["rev-parse", "--verify", parent + "^{commit}^"], in: directory, readOnly: true)
+                    .text.trimmingCharacters(in: .newlines)
+            } else {
+                sha = parent
+            }
+            sheet = .editCommit(.init(revision: sha, label: String(sha.prefix(7)), sha: sha), commit.sha, action)
+        } catch { failure = Failure(title: "Edit Commit", message: error.localizedDescription) }
+    }
+
+    func copyCommitInfo(_ commit: Commit) async {
+        do {
+            let info = try await Git.run(["show", "-s", "--no-show-signature", "--format=fuller", commit.sha, "--"],
+                                         in: directory, readOnly: true)
+            copy(info.text)
+        } catch { failure = Failure(title: "Copy Commit Info", message: error.localizedDescription) }
+    }
+
     func savePatch(_ commit: Commit) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = Self.patchFileName(commit.subject)
@@ -419,6 +440,23 @@ extension RepositoryModel {
         for file in files { NSWorkspace.shared.open(directory.appendingPathComponent(file.path)) }
     }
 
+    func openExternalDiff(_ files: [FileChange], staged: Bool) async {
+        do {
+            var tool = ""
+            for key in ["diff.guitool", "diff.tool"] {
+                let value = try await Git.run(["config", "--get", key], in: directory, readOnly: true, allowedStatus: [0, 1])
+                tool = value.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tool.isEmpty { break }
+            }
+            guard !tool.isEmpty else {
+                failure = Failure(title: "External Diff", message: "Set diff.guitool or diff.tool in your Git configuration, then try again.")
+                return
+            }
+            let arguments = ["--literal-pathspecs", "difftool", "--no-prompt", "--tool=" + tool] + (staged ? ["--cached"] : [])
+            try await Git.run(arguments + ["--"] + files.flatMap { [$0.path, $0.oldPath].compactMap { $0 } }, in: directory, readOnly: true)
+        } catch { failure = Failure(title: "External Diff", message: error.localizedDescription) }
+    }
+
     func copyPaths(_ files: [FileChange]) { copy(files.map(\.path).joined(separator: "\n")) }
 
     /// Save as Patch…（本地改动）：已暂存的用 --cached，未暂存的用工作区 diff，未跟踪文件与 /dev/null 比较。
@@ -540,5 +578,17 @@ extension RepositoryModel {
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
         return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
+extension RepositoryModel {
+    func discardPatch(_ patch: WorkingPatch, from source: FileDiffSource, options: DiffDisplayOptions) async {
+        guard selectedChange == source.file, !isBusy, !source.file.staged else { return }
+        let scope = patch.lineCount.map { "\($0) selected line(s)" } ?? "the selected hunk"
+        guard confirm("Discard " + scope + "?", "This removes these changes from " + source.file.path + " in the working tree.",
+                      "Discard Changes", destructive: true) else { return }
+        await perform("Discarding changes…") {
+            try await source.discard(patch, options: options)
+        }
     }
 }

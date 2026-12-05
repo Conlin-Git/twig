@@ -86,6 +86,7 @@ struct SidebarView: View {
     @State private var branchesExpanded = true
     @State private var remotesExpanded = true
     @State private var tagsExpanded = false
+    @State private var pinnedExpanded = true
     @State private var stashesExpanded = true
     @State private var worktreesExpanded = true
 
@@ -209,6 +210,18 @@ struct SidebarView: View {
     private var refList: some View {
         let filter = repo.branchFilter.trimmingCharacters(in: .whitespaces)
         return List(selection: Binding(get: { repo.sidebarSelection }, set: select)) {
+            let pins = repo.referencePreferences.pinned.filter { id in
+                let name = ref(id)?.name ?? tag(id)?.name
+                return name.map { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) } ?? false
+            }
+            if !pins.isEmpty {
+                DisclosureGroup(isExpanded: $pinnedExpanded) {
+                    ForEach(pins, id: \.self) { id in
+                        Label(ref(id)?.name ?? tag(id)?.name ?? id, systemImage: tag(id) == nil ? "arrow.triangle.branch" : "tag")
+                            .lineLimit(1).tag("pin:" + id)
+                    }
+                } label: { groupTitle("Pinned") }
+            }
             // 与 Fork 一致：分组标题是加粗的普通行，展开箭头在左侧。
             // 与 Fork 一致：有其他工作树时，Worktrees 分组排在最前面。
             if !repo.otherWorktrees.isEmpty {
@@ -284,6 +297,7 @@ struct SidebarView: View {
                 Divider()
                 Button("Copy Path") { repo.copyPath(worktree) }
             } else if let stash = stash(ids.first) {
+                Button("Inspect Changes") { repo.section = .stash(stash.sha) }
                 Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
                 Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
                 Button("Delete '\(stash.title)'…") { Task { await repo.deleteStash(stash) } }.disabled(repo.isBusy)
@@ -305,12 +319,14 @@ struct SidebarView: View {
 
     private func ref(_ id: String?) -> BranchRef? {
         guard let id else { return nil }
-        return repo.branches.first { $0.fullName == id }
+        let fullName = id.hasPrefix("pin:") ? String(id.dropFirst(4)) : id
+        return repo.branches.first { $0.fullName == fullName }
     }
 
     private func tag(_ id: String?) -> TagRef? {
         guard let id else { return nil }
-        return repo.tags.first { $0.id == id }
+        let fullName = id.hasPrefix("pin:") ? String(id.dropFirst(4)) : id
+        return repo.tags.first { $0.id == fullName }
     }
 
     private func worktree(_ id: String?) -> Worktree? {
@@ -328,6 +344,7 @@ struct SidebarView: View {
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
         if let tag = tag(id) { repo.reveal(tag) }
+        if let stash = stash(id) { repo.section = .stash(stash.sha) }
     }
 }
 
@@ -399,6 +416,9 @@ struct BranchMenu: View {
             Button("Delete…") { repo.sheet = .deleteBranch(ref) }.disabled(ref.isHead || busy)
         }
         Divider()
+        Button("Show Only This Branch’s History") { repo.showHistory(of: ref.fullName, at: ref.sha) }
+        ReferenceOptions(repo: repo, ref: ref.fullName)
+        Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.target(ref)) }
         Button("Copy Branch Name") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(ref.isRemote ? ref.branchName : ref.name, forType: .string)
@@ -419,6 +439,7 @@ struct TagMenu: View {
         let busy = repo.isBusy
         let current = repo.headBranch
         let canIntegrate = current != nil && !busy && !repo.isMerging
+        Button("Show Tag Details…") { repo.sheet = .tagDetails(tag) }
         Button("Checkout Commit…") { Task { await repo.checkoutDetached(repo.target(tag)) } }.disabled(busy)
         ForEach(repo.remotes, id: \.self) { remote in
             Button("Push to '\(remote)'…") { Task { await repo.pushTag(tag, to: remote) } }.disabled(busy)
@@ -433,9 +454,24 @@ struct TagMenu: View {
         Divider()
         Button("Delete…") { repo.sheet = .deleteTag(tag) }.disabled(busy)
         Divider()
+        Button("Show Only This Tag’s History") { repo.showHistory(of: tag.id, at: tag.sha) }
+        ReferenceOptions(repo: repo, ref: tag.id)
+        Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.target(tag)) }
         Button("Copy Tag Name") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(tag.name, forType: .string)
+        }
+    }
+}
+
+private struct ReferenceOptions: View {
+    @ObservedObject var repo: RepositoryModel
+    let ref: String
+
+    var body: some View {
+        Button(repo.referencePreferences.pinned.contains(ref) ? "Unpin from Sidebar" : "Pin to Sidebar") { repo.togglePin(ref) }
+        Button(repo.referencePreferences.hidden.contains(ref) ? "Show in History" : "Hide from History") {
+            repo.toggleHistoryVisibility(ref)
         }
     }
 }

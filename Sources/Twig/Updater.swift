@@ -20,6 +20,7 @@ final class Updater {
     }
 
     func checkOnLaunchIfNeeded() {
+        guard !UserDefaults.standard.bool(forKey: "Twig.skipAutomaticUpdates") else { return }
         let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date ?? .distantPast
         guard Date().timeIntervalSince(last) > 24 * 3600 else { return }
         Task { await check(userInitiated: false) }

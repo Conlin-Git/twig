@@ -22,7 +22,40 @@ struct CommitsView: View {
 
     private var history: some View {
         VStack(spacing: 0) {
-            if !repo.filteredRefs.isEmpty {
+            HStack(spacing: 12) {
+                Text("History").font(.headline)
+                Spacer()
+                Menu {
+                    Button("Show Current Branch History") {
+                        if let sha = repo.headSHA { repo.showHistory(of: "HEAD", at: sha) }
+                    }
+                    Button("Show All References") { repo.clearFilter() }
+                        .disabled(repo.filteredRefs.isEmpty && repo.referencePreferences.hidden.isEmpty)
+                    Divider()
+                    Toggle("Follow First Parents", isOn: $repo.firstParentOnly)
+                    Toggle("Include Reflog Commits", isOn: $repo.includeReflogHistory)
+                        .disabled(!repo.filteredRefs.isEmpty || !repo.referencePreferences.hidden.isEmpty)
+                    Toggle("Include Stash Commits", isOn: $repo.includeStashHistory)
+                        .disabled(!repo.filteredRefs.isEmpty)
+                    Toggle("Show Tag Labels", isOn: $repo.showTagBadges)
+                    Button("Collapse Loaded Merges") { repo.setAllMergesCollapsed(true) }
+                    Button("Expand All Merges") { repo.setAllMergesCollapsed(false) }
+                } label: { Label("History Options", systemImage: "line.3.horizontal.decrease.circle") }
+                .fixedSize()
+                Button { repo.sheet = .compareRevisions(repo.selectedCommit.map { repo.target($0) }) } label: {
+                    Label("Compare Revisions", systemImage: "arrow.left.arrow.right")
+                }
+                Button { repo.sheet = .reflog } label: {
+                    Label("Reflog", systemImage: "clock.arrow.circlepath")
+                }
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .disabled(!repo.hasHEAD)
+            Divider()
+            if !repo.filteredRefs.isEmpty || !repo.referencePreferences.hidden.isEmpty {
                 FilterBar(repo: repo)
                 Divider()
             }
@@ -37,11 +70,18 @@ private struct FilterBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            (Text("Filtered by: ").foregroundColor(.secondary)
-                + Text(repo.filterLabels.map { "'\($0)'" }.joined(separator: ", ")))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(repo.filterLabels.joined(separator: "\n"))
+            if !repo.filteredRefs.isEmpty {
+                (Text("Filtered by: ").foregroundColor(.secondary)
+                    + Text(repo.filterLabels.map { "'\($0)'" }.joined(separator: ", ")))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(repo.filterLabels.joined(separator: "\n"))
+            }
+            if !repo.referencePreferences.hidden.isEmpty {
+                Label("\(repo.referencePreferences.hidden.count) hidden", systemImage: "eye.slash")
+                    .foregroundStyle(.secondary)
+                    .help(repo.referencePreferences.hidden.sorted().joined(separator: "\n"))
+            }
             Spacer(minLength: 8)
             Button("Clear filter") { repo.clearFilter() }
                 .buttonStyle(.link)
@@ -79,7 +119,7 @@ struct CommitListView: View {
                                       onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
                                       isHead: commit.sha == repo.headSHA,
                                       emphasized: focused,
-                                      remotes: remotes,
+                                      remotes: remotes, showTags: repo.showTagBadges,
                                       onToggleCollapse: { repo.toggleCollapse(commit) })
                                 .id(commit.sha)
                                 .onTapGesture {
@@ -92,6 +132,13 @@ struct CommitListView: View {
                                     Task { await repo.checkoutDetached(repo.target(commit)) }
                                 })
                                 .contextMenu { CommitMenu(repo: repo, commit: commit) }
+                        }
+                        if repo.hasOlderCommits {
+                            Button(repo.loadingHistory ? "Loading…" : "Load Older Commits") {
+                                Task { await repo.loadOlderCommits() }
+                            }
+                            .disabled(repo.loadingHistory)
+                            .padding(8)
                         }
                     }
                     .frame(width: max(viewport.size.width, 760))
@@ -114,7 +161,9 @@ struct CommitListView: View {
                 }
                 .overlay {
                     if repo.commits.isEmpty {
-                        Text(repo.loaded ? "No commits yet" : "Loading…").foregroundStyle(.secondary)
+                        if !repo.loaded || repo.loadingHistory { Text("Loading…").foregroundStyle(.secondary) }
+                        else if !repo.referencePreferences.hidden.isEmpty { Text("No commits from visible references").foregroundStyle(.secondary) }
+                        else { Text("No commits yet").foregroundStyle(.secondary) }
                     }
                 }
             }
@@ -148,6 +197,16 @@ struct CommitMenu: View {
         Button("Interactively Rebase '\(branch)' to Here…") { repo.sheet = .interactiveRebase(repo.target(commit)) }
             .disabled(blocked || isHead || !onBranch)
         Divider()
+        if let parent = commit.parents.first, commit.parents.count == 1 {
+            Menu("Edit This Commit") {
+                ForEach(RebaseAction.forkOrder.filter { $0 != .pick }) { action in
+                    Button(action.title + "…") {
+                        Task { await repo.prepareCommitEdit(commit, parent: parent, action: action) }
+                    }
+                    .disabled(action.combinesWithPrevious && repo.commits.first(where: { $0.sha == parent })?.parents.isEmpty == true)
+                }
+            }.disabled(blocked || !onBranch || repo.headBranch == nil)
+        }
         Button("Reset '\(branch)' to Here…") { repo.sheet = .reset(commit) }.disabled(blocked)
         Divider()
         Button("Checkout Commit…") { Task { await repo.checkoutDetached(repo.target(commit)) } }.disabled(blocked)
@@ -155,8 +214,16 @@ struct CommitMenu: View {
         Button("Revert Commit…") { repo.sheet = .revert(commit) }.disabled(blocked || !repo.hasHEAD)
         Button("Save as Patch…") { repo.savePatch(commit) }.disabled(busy || commit.parents.count > 1)
         Divider()
+        Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.target(commit)) }
         Button("Compare to Local Changes") { repo.sheet = .compare(commit) }
         Divider()
+        ForEach(repo.branches.filter { $0.sha == commit.sha }) { ref in
+            Menu(ref.name) { BranchMenu(repo: repo, ref: ref) }
+        }
+        ForEach(repo.tags.filter { $0.sha == commit.sha }) { tag in
+            Menu(tag.name) { TagMenu(repo: repo, tag: tag) }
+        }
+        Button("Copy Commit Info") { Task { await repo.copyCommitInfo(commit) } }
         Button("Copy Commit SHA") { repo.copySHA(commit) }.keyboardShortcut("c")
     }
 }
@@ -174,6 +241,7 @@ private struct CommitRow: View {
     /// 列表有焦点时选中行用强调色，否则为灰色（与 Fork 一致）。
     let emphasized: Bool
     let remotes: Set<String>
+    let showTags: Bool
     let onToggleCollapse: () -> Void
 
     private var isMerge: Bool { commit.parents.count > 1 }
@@ -256,7 +324,7 @@ private struct CommitRow: View {
             result.append((label, remote != nil))
         }
         for label in commit.refs where label.kind == .remote && !merged.contains(label.name) { result.append((label, false)) }
-        for label in commit.refs where label.kind == .tag { result.append((label, false)) }
+        for label in commit.refs where showTags && label.kind == .tag { result.append((label, false)) }
         return result
     }
 }

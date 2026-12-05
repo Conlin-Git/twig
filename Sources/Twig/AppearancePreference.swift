@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class AppearancePreference: NSObject {
+final class AppearancePreference: NSObject, NSMenuItemValidation {
     enum Mode: String, CaseIterable {
         case system, light, dark
 
@@ -45,6 +45,11 @@ final class AppearancePreference: NSObject {
             item.representedObject = choice.rawValue
             item.state = choice == mode ? .on : .off
         }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.state = menuItem.representedObject as? String == mode.rawValue ? .on : .off
+        return true
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {

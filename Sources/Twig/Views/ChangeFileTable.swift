@@ -2,10 +2,21 @@ import AppKit
 import SwiftUI
 import TwigCore
 
+struct WorkingFileDisplay: Equatable {
+    let version: Int
+    let filter: String
+    let flat: Bool
+    var custom: Bool { flat || !filter.isEmpty }
+}
+
 /// 固定行高的 AppKit 表格只为可见行借用单元格。滚动时不发布仓库状态，也不重建文件树。
 struct ChangeFileTable: NSViewRepresentable {
     @ObservedObject var repo: RepositoryModel
     let staged: Bool
+    let display: WorkingFileDisplay
+    let ready: Bool
+    let rows: [FileTreeRow]
+    let preview: (FileChange) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(repo: repo, staged: staged) }
 
@@ -29,6 +40,7 @@ struct ChangeFileTable: NSViewRepresentable {
         table.target = coordinator
         table.toggleFolder = { [weak coordinator] row in coordinator?.toggleFolder(row) == true }
         table.doubleAction = #selector(Coordinator.openSelection(_:))
+        table.previewSelection = { [weak coordinator] rows in coordinator?.showPreview(rows) }
         table.fileMenu = { [weak coordinator] indexes in coordinator?.menu(for: indexes) }
         table.setAccessibilityLabel(staged ? "Staged files" : "Unstaged files")
 
@@ -42,15 +54,18 @@ struct ChangeFileTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
-        context.coordinator.update(table)
+        context.coordinator.preview = preview
+        context.coordinator.update(table, display: display, ready: ready, rows: rows)
     }
 
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let repo: RepositoryModel
         let staged: Bool
+        var preview: ((FileChange) -> Void)?
         private var rows: [FileTreeRow] = []
         private var positions: [String: Int] = [:]
-        private var version: Int?
+        private var display: WorkingFileDisplay?
+        private var ready = false
         private var lastSelection: Set<String> = []
         private var updating = false
 
@@ -59,15 +74,16 @@ struct ChangeFileTable: NSViewRepresentable {
             self.staged = staged
         }
 
-        func update(_ table: NSTableView) {
-            let next = staged ? repo.stagedRowsVersion : repo.unstagedRowsVersion
+        func update(_ table: NSTableView, display next: WorkingFileDisplay, ready isReady: Bool, rows newRows: [FileTreeRow]) {
+            let rowsChanged = display != next || ready != isReady
             let ids = repo.selectedChangeIDs
-            guard version != next || lastSelection != ids else { return }
+            guard rowsChanged || lastSelection != ids else { return }
             updating = true
             defer { updating = false }
-            if version != next {
-                version = next
-                rows = staged ? repo.stagedRows : repo.unstagedRows
+            if rowsChanged {
+                display = next
+                ready = isReady
+                rows = newRows
                 positions.removeAll(keepingCapacity: true)
                 for (index, row) in rows.enumerated() { positions[row.id] = index }
                 table.reloadData()
@@ -121,6 +137,11 @@ struct ChangeFileTable: NSViewRepresentable {
             return repo.status.selected(ids, staged: staged)
         }
 
+        func showPreview(_ indexes: IndexSet) {
+            let selection = files(at: indexes)
+            if selection.count == 1, let file = selection.first, file.kind != .conflicted { preview?(file) }
+        }
+
         private func transfer(_ files: [FileChange]) {
             Task { staged ? await repo.unstage(files) : await repo.stage(files) }
         }
@@ -131,11 +152,40 @@ struct ChangeFileTable: NSViewRepresentable {
             let menu = NSMenu()
             menu.autoenablesItems = false
             let busy = repo.isBusy, conflicted = files.contains { $0.kind == .conflicted }
+            menu.addItem(FileAction("Quick Look Changes", enabled: files.count == 1 && !conflicted) { self.preview?(first) })
             menu.addItem(FileAction("Open") { self.repo.open(files) })
+            if files.count == 1 {
+                let url = self.repo.directory.appendingPathComponent(first.path)
+                let applications = NSWorkspace.shared.urlsForApplications(toOpen: url)
+                if !applications.isEmpty {
+                    let choices = NSMenu()
+                    choices.autoenablesItems = false
+                    for app in applications {
+                        let title = FileManager.default.displayName(atPath: app.path)
+                        choices.addItem(FileAction(title) {
+                            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) { _, error in
+                                if let error { Task { @MainActor in self.repo.failure = .init(title: "Open With", message: error.localizedDescription) } }
+                            }
+                        })
+                    }
+                    let item = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+                    item.submenu = choices
+                    menu.addItem(item)
+                }
+            }
+            menu.addItem(FileAction("External Diff…", enabled: !busy && !conflicted && first.kind != .untracked) {
+                Task { await self.repo.openExternalDiff(files, staged: self.staged) }
+            })
             menu.addItem(FileAction("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting(files.map { self.repo.directory.appendingPathComponent($0.path) })
             })
             menu.addItem(.separator())
+            if files.count == 1, let head = repo.headSHA, ![.untracked, .added].contains(first.kind) {
+                let path = first.oldPath ?? first.path
+                menu.addItem(FileAction("File History…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: false) })
+                menu.addItem(FileAction("Blame / Timeline…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: true) })
+                menu.addItem(.separator())
+            }
             menu.addItem(FileAction(staged ? "Unstage" : "Stage", enabled: !busy) { self.transfer(files) })
             if staged {
                 menu.addItem(FileAction("Unstage All", enabled: !busy) { Task { await self.repo.unstageAll() } })
@@ -163,6 +213,11 @@ struct ChangeFileTable: NSViewRepresentable {
             })
             menu.addItem(FileAction("Save as Patch…", enabled: !busy && !conflicted) { self.repo.savePatch(files) })
             menu.addItem(.separator())
+            menu.addItem(FileAction("Copy Full Path") {
+                let paths = files.map { self.repo.directory.appendingPathComponent($0.path).path }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+            })
             menu.addItem(FileAction("Copy Path") { self.repo.copyPaths(files) })
             return menu
         }
@@ -183,6 +238,7 @@ private final class FileAction: NSMenuItem {
 }
 
 private final class FileTableView: NSTableView {
+    var previewSelection: ((IndexSet) -> Void)?
     var fileMenu: ((IndexSet) -> NSMenu?)?
     var toggleFolder: ((Int) -> Bool)?
 
@@ -193,7 +249,9 @@ private final class FileTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if (event.keyCode == 36 || event.keyCode == 76), event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+        if event.keyCode == 49, event.modifierFlags.intersection([.command, .option, .control]).isEmpty, selectedRowIndexes.count == 1 {
+            previewSelection?(selectedRowIndexes)
+        } else if (event.keyCode == 36 || event.keyCode == 76), event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
            !selectedRowIndexes.isEmpty, let doubleAction {
             sendAction(doubleAction, to: target)
         } else { super.keyDown(with: event) }

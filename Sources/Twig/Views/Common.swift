@@ -16,6 +16,7 @@ enum Palette {
     static let canvas = surface(light: 0xFFFFFF, dark: 0x282828)
     static let history = surface(light: 0xFFFFFF, dark: 0x24292C)
     static let files = surface(light: 0xF5F8FA, dark: 0x24292C)
+    static let localChangesList = surface(light: 0xF5F8FA, dark: 0x282828)
     static let sidebar = surface(light: 0xEAF1F3, dark: 0x1D2022)
     static let inactiveSidebar = surface(light: 0xEAF1F3, dark: 0x272C2D)
     static let chrome = surface(light: 0xEFF4F5, dark: 0x282828)
@@ -239,7 +240,7 @@ struct PaneHeader<Trailing: View>: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
-        .background(Palette.chrome)
+        .background(Palette.detailTabBar)
     }
 }
 

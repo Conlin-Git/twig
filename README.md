@@ -92,6 +92,8 @@ func openInTwig(_ repositories: [URL]) {
 
 </details>
 
+[查看本机 Fork 与 Twig 的功能对照和操作入口](docs/fork-comparison.md)
+
 ## 从源码构建与验证
 
 在仓库根目录使用 Swift 5.10 或更高版本构建和测试。

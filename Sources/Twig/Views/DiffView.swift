@@ -27,8 +27,13 @@ struct DiffView: View {
     let source: FileDiffSource?
     let toolbarFile: FileChange?
     let forceSplit: Bool
+    typealias TransferHunk = (FileDiffSource, WorkingPatch, DiffDisplayOptions) -> Void
+    let transferHunk: TransferHunk?
+    let discardHunk: TransferHunk?
     init(lines: [DiffLine], source: FileDiffSource?, toolbarFile: FileChange? = nil, forceSplit: Bool = false,
-         placeholder: String = "No file selected") {
+         placeholder: String = "No file selected", transferHunk: TransferHunk? = nil, discardHunk: TransferHunk? = nil) {
+        self.discardHunk = discardHunk
+        self.transferHunk = transferHunk
         self.toolbarFile = toolbarFile
         self.forceSplit = forceSplit
         self.initialLines = lines
@@ -41,6 +46,8 @@ struct DiffView: View {
     @State private var showLarge = false
     @State private var saving = false
     @State private var topLine: Int?
+    @State private var selectedLines: Set<Int> = []
+    @State private var historyRequest: LineHistoryRequest?
     @AppStorage("Twig.diff.invisibles") private var invisibles = false
     @AppStorage("Twig.diff.wrapLines") private var wrap = false
     @AppStorage("Twig.diff.entireFile") private var entireFile = false
@@ -94,6 +101,31 @@ struct DiffView: View {
                 }
                 .padding(.horizontal, 4).frame(height: 19)
                 Divider()
+            if !selectedLines.isEmpty, let source {
+                HStack(spacing: 8) {
+                    Text("\(selectedLines.count) selected").foregroundStyle(.secondary)
+                    if let transferHunk {
+                        Button(source.file.staged ? "Unstage Selected Lines" : "Stage Selected Lines") {
+                        if let patch = WorkingPatch(lineIDs: selectedLines, in: lines) {
+                            transferHunk(source, patch, options)
+                        }
+                    }
+                    }
+                    Menu("More") {
+                        if let index = selectedLines.min(), lines.indices.contains(index) {
+                            Button("History for Selected Lines…") { handle(.history, line: lines[index], source: source) }
+                            Button("Copy as Patch") { handle(.copy, line: lines[index], source: source) }
+                            if discardHunk != nil, !source.file.staged {
+                                Button("Discard Changes…", role: .destructive) { handle(.discard, line: lines[index], source: source) }
+                            }
+                        }
+                    }.fixedSize()
+                    Button("Clear") { selectedLines.removeAll() }
+                    Spacer()
+                }
+                .font(.system(size: 12)).padding(.horizontal, 8).padding(.vertical, 3)
+                Divider()
+            }
             if lines.last?.isPreviewLimit == true, let source {
                 HStack {
                     Text("Partial diff preview").foregroundStyle(.secondary)
@@ -113,6 +145,9 @@ struct DiffView: View {
             } else { content }
             }
         }
+        .sheet(item: $historyRequest) { SelectedLineHistorySheet(request: $0) }
+        .onChange(of: lines) { _, _ in selectedLines.removeAll() }
+        .onChange(of: options) { _, _ in selectedLines.removeAll() }
         .task(id: request) {
             guard let request else { filtered = nil; return }
             let rows = await request.source.preview(options: request.options)
@@ -182,7 +217,115 @@ struct DiffView: View {
         } else {
             DiffLayout(lines: lines, split: forceSplit || split, wrap: wrap, invisibles: invisibles, topLine: $topLine)
                 .equatable()
+                .environment(\.workingHunkControl, hunkControl)
+                .environment(\.diffSelectionActions, rowActions)
             .background(Palette.canvas)
+        }
+    }
+
+    private var patchable: Bool {
+        guard let source else { return false }
+        return [.added, .deleted, .untracked, .modified].contains(source.file.kind) &&
+            !options.ignoreWhitespace && lines.last?.isPreviewLimit != true
+    }
+
+    private var rowActions: DiffSelectionActions? {
+        guard let source else { return nil }
+        return DiffSelectionActions(canPatch: patchable, canDiscard: discardHunk != nil && !source.file.staged) {
+            handle($0, line: $1, source: source)
+        }
+    }
+
+    private func handle(_ command: DiffSelectionCommand, line: DiffLine, source: FileDiffSource) {
+        let visible = lines, settings = options
+        let rows: [DiffLine]
+        if line.kind == .hunk {
+            rows = Array(visible.dropFirst(line.id + 1).prefix { $0.kind != .hunk }.filter { $0.kind == .added || $0.kind == .removed })
+        } else if selectedLines.contains(line.id) { rows = visible.filter { selectedLines.contains($0.id) } }
+        else { rows = [line] }
+        if command == .history {
+            historyRequest = LineHistoryRequest(source: source, selected: rows, preview: visible, options: settings)
+            return
+        }
+        let selection = line.kind == .hunk ? WorkingPatch(heading: line.id, in: visible)
+            : WorkingPatch(lineIDs: Set(rows.map(\.id)), in: visible)
+        guard let selection else { return }
+        if command == .discard { discardHunk?(source, selection, settings); return }
+        Task { @MainActor in
+            do {
+                let patch = try await source.patchText(selection, options: settings)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(patch, forType: .string)
+            } catch { NSAlert(error: error).runModal() }
+        }
+    }
+
+    private var hunkControl: WorkingHunkControl? {
+        guard let source, patchable else { return nil }
+        let visible = lines, settings = options
+        return WorkingHunkControl(title: transferHunk == nil ? nil : source.file.staged ? "Unstage Hunk" : "Stage Hunk",
+                                  selection: selectedLines, toggle: { id in
+            if !selectedLines.insert(id).inserted { selectedLines.remove(id) }
+        }) { heading in
+            if let hunk = WorkingPatch(heading: heading, in: visible) { transferHunk?(source, hunk, settings) }
+        }
+    }
+}
+
+private struct WorkingHunkControl {
+    let title: String?
+    let selection: Set<Int>
+    let toggle: (Int) -> Void
+    let perform: (Int) -> Void
+}
+
+private struct WorkingHunkKey: EnvironmentKey {
+    static let defaultValue: WorkingHunkControl? = nil
+}
+
+private extension EnvironmentValues {
+    var workingHunkControl: WorkingHunkControl? {
+        get { self[WorkingHunkKey.self] }
+        set { self[WorkingHunkKey.self] = newValue }
+    }
+}
+
+private struct DiffLineSelection: View {
+    let line: DiffLine?
+    @Environment(\.workingHunkControl) private var control
+    var body: some View {
+        if let control {
+            if let line, line.kind == .removed || line.kind == .added {
+                let selected = control.selection.contains(line.id)
+                Button { control.toggle(line.id) } label: {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.7))
+                        .frame(width: 20, height: 17)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Select " + (line.kind == .added ? "added" : "removed") + " line " + String(line.newNumber ?? line.oldNumber ?? 0))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("Select this line for staging or unstaging")
+            } else { Color.clear.frame(width: 20, height: 17) }
+        }
+    }
+}
+
+private struct HunkHeading: View {
+    let line: DiffLine
+    @Environment(\.workingHunkControl) private var control
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if line.kind == .hunk, let control, let title = control.title {
+                Button(title) { control.perform(line.id) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .font(.system(size: 11, weight: .medium))
+                    .accessibilityLabel(title + " " + line.text)
+            }
+            Text(line.text).foregroundStyle(.secondary)
         }
     }
 }
@@ -222,6 +365,7 @@ private struct DiffLayout: View, Equatable {
 }
 
 private struct DiffScrollPane: View {
+    @Environment(\.workingHunkControl) private var hunkControl
     let lines: [DiffLine]
     let gutter: CGFloat
     let textWidth: CGFloat
@@ -267,7 +411,8 @@ private struct DiffScrollPane: View {
                 }
                 GeometryReader { geometry in
                     let naturalWidth = pairs == nil ? textWidth + gutter * 2 + 27 : 2 * (textWidth + gutter + 12) + 1
-                    let width = wrap ? geometry.size.width : max(geometry.size.width, naturalWidth)
+                    let selectionWidth: CGFloat = hunkControl == nil ? 0 : pairs == nil ? 20 : 40
+                    let width = wrap ? geometry.size.width : max(geometry.size.width, naturalWidth + selectionWidth)
                     ScrollView(wrap ? .vertical : [.horizontal, .vertical]) {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             if let pairs {
@@ -294,6 +439,7 @@ private struct DiffScrollPane: View {
 }
 
 private struct DiffLineRow: View {
+    @Environment(\.workingHunkControl) private var hunkControl
     let line: DiffLine
     let gutter: CGFloat
     let minWidth: CGFloat
@@ -304,6 +450,7 @@ private struct DiffLineRow: View {
         HStack(alignment: .top, spacing: 0) {
             // Fork：行号字号更小、灰色，行号栏与内容之间有一条细分隔线；每行 17pt。
             HStack(alignment: .top, spacing: 0) {
+                DiffLineSelection(line: line)
                 Text(line.oldNumber.map(String.init) ?? "")
                     .frame(width: gutter, alignment: .trailing)
                 Text(line.newNumber.map(String.init) ?? "")
@@ -322,17 +469,20 @@ private struct DiffLineRow: View {
             content
                 .padding(.leading, 4)
                 .padding(.trailing, 16)
-                .frame(width: max(0, minWidth - gutter * 2 - 7), alignment: .leading)
+                .frame(width: max(0, minWidth - gutter * 2 - 7 - (hunkControl == nil ? 0 : 20)), alignment: .leading)
                 .frame(minHeight: 17, alignment: .leading)
                 .background(background)
         }
         .font(.system(size: 12, design: .monospaced))
         .textSelection(.enabled)
+        .modifier(DiffSelectionMenu(line: line))
     }
 
     @ViewBuilder private var content: some View {
         switch line.kind {
-        case .hunk, .meta:
+        case .hunk:
+            HunkHeading(line: line).fixedSize(horizontal: !wrap, vertical: true)
+        case .meta:
             Text(line.text).foregroundStyle(.secondary).fixedSize(horizontal: !wrap, vertical: true)
         default:
             Text(line.attributedText(invisibles: invisibles)).fixedSize(horizontal: !wrap, vertical: true)
@@ -377,7 +527,7 @@ private struct SplitDiffLineView: View {
     var body: some View {
         Group {
             if let heading = pair.heading {
-                Text(heading.text).foregroundStyle(.secondary).padding(.horizontal, 6)
+                HunkHeading(line: heading).modifier(DiffSelectionMenu(line: heading)).padding(.horizontal, 6)
                     .frame(width: width, alignment: .leading)
             } else {
                 HStack(alignment: .top, spacing: 0) {
@@ -394,6 +544,7 @@ private struct SplitDiffLineView: View {
     private func side(_ side: SplitDiffRow.Side?, old: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 4) {
+                DiffLineSelection(line: side?.line)
                 let number = old ? side?.line.oldNumber : side?.line.newNumber
                 Text(number.map(String.init) ?? "").foregroundStyle(.secondary)
                     .frame(width: gutter, alignment: .trailing)
@@ -405,5 +556,6 @@ private struct SplitDiffLineView: View {
         .frame(minHeight: 17, alignment: .topLeading)
         .background(side?.line.kind == .removed ? Palette.diffRemoval :
                     side?.line.kind == .added ? Palette.diffAddition : Color.clear)
+        .modifier(DiffSelectionMenu(line: side?.line))
     }
 }

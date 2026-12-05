@@ -95,7 +95,7 @@ private final class PreviewRequest: @unchecked Sendable {
 
 /// 预览和完整导出共用同一文件、提交、Git 参数与退出码约定。
 public struct FileDiffSource: Equatable, Sendable {
-    public enum Scope: Equatable, Sendable { case changes, commit(String), compare(String) }
+    public enum Scope: Equatable, Sendable { case changes, commit(String), compare(String), revisions(base: String, tip: String) }
     public let file: FileChange
     public let scope: Scope
     public let directory: URL
@@ -119,6 +119,8 @@ public struct FileDiffSource: Equatable, Sendable {
             return ["--literal-pathspecs", "show", "--format=", "--no-ext-diff", "-M", "--diff-merges=first-parent", sha, "--"] + paths
         case .compare(let sha):
             return GitCommand.diffFile(base: sha, paths: paths)
+        case .revisions(let base, let tip):
+            return ["--literal-pathspecs", "diff", "--no-ext-diff", "-M", base, tip, "--"] + paths
         }
     }
 
@@ -128,6 +130,16 @@ public struct FileDiffSource: Equatable, Sendable {
         var args = defaultArguments
         args.insert(contentsOf: options.arguments, at: 2)
         return args
+    }
+
+    func writeSelectionDiff(to url: URL, options: DiffDisplayOptions) async throws {
+        var args = arguments(options)
+        args.insert(contentsOf: ["--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--output=" + url.path], at: 2)
+        try await Git.run(args, in: directory, readOnly: true, allowedStatus: allowedStatus)
+    }
+
+    func previewForLineMapping() async throws -> [DiffLine] {
+        try await Git.diffPreview(arguments(.init(context: 0)), in: directory, allowedStatus: allowedStatus)
     }
 
     public func preview(options: DiffDisplayOptions = .init()) async -> [DiffLine] {

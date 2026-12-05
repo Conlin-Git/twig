@@ -386,6 +386,7 @@ struct CherryPickSheet: View {
 struct InteractiveRebaseSheet: View {
     @ObservedObject var repo: RepositoryModel
     let base: RepositoryModel.Target
+    var preset: (sha: String, action: RebaseAction)? = nil
     /// 新的在前（与 Fork 一致）；执行时反转为 git 的 todo 顺序。
     @State private var items: [RebaseItem] = []
     @State private var plan: InteractiveRebase.Plan?
@@ -477,7 +478,19 @@ struct InteractiveRebaseSheet: View {
                 let loaded = try await InteractiveRebase.load(base: base.revision, in: repo.directory)
                 plan = loaded
                 items = loaded.items.reversed()
-                selection = items.first?.id
+                if let preset {
+                    guard let index = items.firstIndex(where: { $0.sha == preset.sha }) else {
+                        items = []
+                        plan = nil
+                        loadError = "The selected commit is no longer part of this rebase."
+                        loading = false
+                        return
+                    }
+                    items[index].action = preset.action
+                    selection = preset.sha
+                } else {
+                    selection = items.first?.id
+                }
             } catch {
                 loadError = error.localizedDescription
             }

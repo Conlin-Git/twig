@@ -709,6 +709,29 @@ final class OperationsTests: XCTestCase {
 
     // MARK: - 储藏
 
+    func testInspectStashSeparatesIndexWorktreeAndUntrackedFiles() async throws {
+        let repo = try await makeRepo()
+        try await commit("sample", "base\n", "base", repo)
+        try await git(["mv", "sample", "renamed"], repo)
+        try write("worktree\n", "renamed", repo)
+        let binary = repo.appendingPathComponent("file[1].bin")
+        try Data([0, 159, 2]).write(to: binary)
+        try await git(["stash", "push", "-u", "-m", "Inspect"], repo)
+        let out = try await git(["stash", "list", "--format=" + StashParser.format], repo)
+        let entry = try XCTUnwrap(StashParser.parse(out).first)
+        // Newer entries may change the reflog index while the original inspector stays open.
+        try write("later\n", "sample", repo)
+        try await git(["stash", "push", "-m", "Later"], repo)
+        let files = try await StashFile.load(entry, in: repo)
+        XCTAssertEqual(files.map(\.group), [.staged, .unstaged, .untracked])
+        XCTAssertEqual(files[0].file.oldPath, "sample")
+        XCTAssertEqual(files[0].file.path, "renamed")
+        let tracked = await files[1].source(in: repo).preview()
+        XCTAssertTrue(tracked.contains { $0.kind == .added && $0.text.contains("worktree") })
+        let untracked = await files[2].source(in: repo).preview()
+        XCTAssertTrue(untracked.contains { $0.text.contains("Binary") })
+    }
+
     func testStash() async throws {
         let repo = try await makeRepo()
         try await commit("a.txt", "1\n", "one", repo)

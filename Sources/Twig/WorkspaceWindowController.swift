@@ -76,6 +76,14 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
         window.toolbar = toolbar
+        window.publisher(for: \.effectiveAppearance, options: [.initial, .new])
+            .map { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+            .removeDuplicates()
+            .sink { [weak window] dark in
+                window?.backgroundColor = dark ? NSColor(Palette.chrome) : .windowBackgroundColor
+                window?.titlebarAppearsTransparent = dark
+            }
+            .store(in: &cancellables)
 
         restoreFrame(window)
 
@@ -250,6 +258,28 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     // MARK: - 菜单 / 工具栏动作
 
+    @objc func closeOtherRepositoryTabs(_ sender: Any?) {
+        if let selected { workspace.closeOthers(selected.id) }
+    }
+
+    @objc func moveTabOut(_ sender: Any?) {
+        guard let selected, let frame = window?.frame else { return }
+        Self.tearOffRepository(selected.id, at: NSPoint(x: frame.midX + 22, y: frame.maxY - 22))
+    }
+
+    @objc func mergeWorkspaceWindows(_ sender: Any?) {
+        let original = selected?.id
+        for source in Self.all where source !== self {
+            for repository in source.workspace.repositories {
+                // Keep a second tab for the same path in its original window to preserve its draft.
+                if !workspace.repositories.contains(where: { $0.info.root == repository.info.root }) {
+                    Self.moveRepository(repository.id, to: workspace)
+                }
+            }
+        }
+        if let original { workspace.select(original) }
+    }
+
     @objc func closeTab(_ sender: Any?) {
         guard let repo = selected else { window?.performClose(sender); return }
         workspace.close(repo.id)
@@ -260,6 +290,12 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     @objc func selectPreviousRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(-1) }
     @objc func showLocalChanges(_ sender: Any?) { selected?.section = .changes }
     @objc func showAllCommits(_ sender: Any?) { selected?.section = .commits }
+
+    @objc func inspectRepository(_ sender: NSMenuItem) {
+        guard let selected, let name = sender.representedObject as? String,
+              let tool = RepositoryInspector.Tool(rawValue: name) else { return }
+        RepositoryInspector.show(tool, for: selected)
+    }
     @objc func refresh(_ sender: Any?) { if let repo = selected { Task { await repo.refresh() } } }
     /// 与 Fork 一致：Fetch… 打开弹窗，Quick Fetch / Pull / Push 直接执行（按住 ⌥ 显示）。
     @objc func fetch(_ sender: Any?) { selected?.sheet = .fetch }
@@ -272,6 +308,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     @objc func newBranch(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newBranch(target) } }
     @objc func newTag(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newTag(target) } }
     @objc func applyPatch(_ sender: Any?) { selected?.applyPatch() }
+    @objc func showRepositoryTool(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let tool = RepositoryTool(rawValue: value) else { return }
+        selected?.sheet = .repositoryTool(tool)
+    }
     @objc func newWorktree(_ sender: Any?) { selected?.sheet = .newWorktree(nil) }
     @objc func revealInFinder(_ sender: Any?) {
         if let repo = selected { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
@@ -296,15 +336,20 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
             guard let repo = selected else { return false }
             return !repo.isBusy && repo.headTarget != nil
         }
-        if action == #selector(applyPatch(_:)) {
+        if action == #selector(applyPatch(_:)) || action == #selector(showRepositoryTool(_:)) {
             guard let repo = selected else { return false }
             return !repo.isBusy
         }
         if [#selector(refresh(_:)), #selector(showLocalChanges(_:)), #selector(showAllCommits(_:)),
-            #selector(revealInFinder(_:))].contains(action) {
+            #selector(inspectRepository(_:)), #selector(revealInFinder(_:))].contains(action) {
             return selected != nil
         }
-        if [#selector(selectNextRepositoryTab(_:)), #selector(selectPreviousRepositoryTab(_:))].contains(action) {
+        if action == #selector(mergeWorkspaceWindows(_:)) {
+            let roots = Set(workspace.repositories.map { $0.info.root })
+            return Self.all.contains { other in other !== self && other.workspace.repositories.contains { !roots.contains($0.info.root) } }
+        }
+        if [#selector(closeOtherRepositoryTabs(_:)), #selector(moveTabOut(_:)),
+            #selector(selectNextRepositoryTab(_:)), #selector(selectPreviousRepositoryTab(_:))].contains(action) {
             return workspace.repositories.count > 1
         }
         return true

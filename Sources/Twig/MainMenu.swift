@@ -1,4 +1,5 @@
 import AppKit
+import TwigCore
 
 @MainActor
 enum MainMenu {
@@ -7,7 +8,12 @@ enum MainMenu {
 
         let app = submenu(main, "Twig")
         item(app, "About Twig", #selector(AppDelegate.showAbout(_:)), "")
+        item(app, "Settings…", #selector(AppDelegate.clientSettings(_:)), ",")
+        item(app, "Hosting Accounts…", #selector(AppDelegate.accounts(_:)), "")
+        item(app, "Repository SSH Identity…", #selector(AppDelegate.sshSettings(_:)), "")
         item(app, "Check for Updates…", #selector(AppDelegate.checkForUpdates(_:)), "")
+        app.addItem(.separator())
+        NSApp.servicesMenu = submenu(app, "Services")
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Twig", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         item(app, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
@@ -16,11 +22,18 @@ enum MainMenu {
         app.addItem(withTitle: "Quit Twig", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let file = submenu(main, "File")
+        item(file, "New Window", #selector(AppDelegate.newWorkspace(_:)), "n")
         item(file, "New Tab…", #selector(NSResponder.newWindowForTab(_:)), "t")
+        item(file, "New Repository…", #selector(AppDelegate.createRepository(_:)), "")
+        item(file, "Clone Repository…", #selector(AppDelegate.cloneRepository(_:)), "")
         item(file, "Open Repository…", #selector(AppDelegate.openRepository(_:)), "o")
+        submenu(file, "Open Recent").delegate = RecentMenu.shared
+        item(file, "Quick Launch…", #selector(WorkspaceWindowController.showQuickLaunch(_:)), "p", [.command, .option])
         item(file, "Open in New Window…", #selector(AppDelegate.openRepositoryInNewWindow(_:)), "o", [.command, .shift])
         file.addItem(.separator())
         item(file, "Close Tab", #selector(WorkspaceWindowController.closeTab(_:)), "w")
+        item(file, "Close Other Tabs", #selector(WorkspaceWindowController.closeOtherRepositoryTabs(_:)), "")
+        item(file, "Close All Workspace Windows", #selector(AppDelegate.closeWorkspaces(_:)), "")
         item(file, "Close Window", #selector(NSWindow.performClose(_:)), "w", [.command, .shift])
 
         let edit = submenu(main, "Edit")
@@ -32,9 +45,40 @@ enum MainMenu {
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
+        let find = submenu(edit, "Find")
+        for (title, action, key, modifiers): (String, NSTextFinder.Action, String, NSEvent.ModifierFlags) in [
+            ("Find…", .showFindInterface, "f", [.command]),
+            ("Find and Replace…", .showReplaceInterface, "f", [.command, .option]),
+            ("Find Next", .nextMatch, "g", [.command]),
+            ("Find Previous", .previousMatch, "g", [.command, .shift]),
+            ("Use Selection for Find", .setSearchString, "e", [.command])
+        ] {
+            item(find, title, #selector(NSTextView.performTextFinderAction(_:)), key, modifiers).tag = action.rawValue
+        }
+        item(find, "Jump to Selection", #selector(NSTextView.centerSelectionInVisibleArea(_:)), "j")
+
+        let spelling = submenu(edit, "Spelling and Grammar")
+        item(spelling, "Show Spelling and Grammar", #selector(NSTextView.showGuessPanel(_:)), "")
+        item(spelling, "Check Document Now", #selector(NSTextView.checkSpelling(_:)), "")
+        item(spelling, "Check Spelling While Typing", #selector(NSTextView.toggleContinuousSpellChecking(_:)), "")
+        item(spelling, "Check Grammar With Spelling", #selector(NSTextView.toggleGrammarChecking(_:)), "")
+        let substitutions = submenu(edit, "Substitutions")
+        item(substitutions, "Smart Quotes", #selector(NSTextView.toggleAutomaticQuoteSubstitution(_:)), "")
+        item(substitutions, "Smart Dashes", #selector(NSTextView.toggleAutomaticDashSubstitution(_:)), "")
+        item(substitutions, "Text Replacement", #selector(NSTextView.toggleAutomaticTextReplacement(_:)), "")
+        let transformations = submenu(edit, "Transformations")
+        item(transformations, "Make Upper Case", #selector(NSTextView.uppercaseWord(_:)), "")
+        item(transformations, "Make Lower Case", #selector(NSTextView.lowercaseWord(_:)), "")
+        item(transformations, "Capitalize", #selector(NSTextView.capitalizeWord(_:)), "")
+
         let view = submenu(main, "View")
         item(view, "Local Changes", #selector(WorkspaceWindowController.showLocalChanges(_:)), "1")
         item(view, "All Commits", #selector(WorkspaceWindowController.showAllCommits(_:)), "2")
+        let insights = submenu(view, "Repository Insights")
+        for tool in RepositoryInspector.Tool.allCases {
+            let entry = item(insights, tool.rawValue + "…", #selector(WorkspaceWindowController.inspectRepository(_:)), "")
+            entry.representedObject = tool.rawValue
+        }
         view.addItem(.separator())
         item(view, "Refresh", #selector(WorkspaceWindowController.refresh(_:)), "r")
         item(view, "Toggle Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control])
@@ -57,6 +101,10 @@ enum MainMenu {
         item(repository, "New Worktree…", #selector(WorkspaceWindowController.newWorktree(_:)), "")
         repository.addItem(.separator())
         item(repository, "Apply Patch…", #selector(WorkspaceWindowController.applyPatch(_:)), "")
+        for tool in RepositoryTool.allCases {
+            item(repository, tool.title + "…", #selector(WorkspaceWindowController.showRepositoryTool(_:)), "")
+                .representedObject = tool.rawValue
+        }
         repository.addItem(.separator())
         item(repository, "Reveal in Finder", #selector(WorkspaceWindowController.revealInFinder(_:)), "")
 
@@ -66,6 +114,8 @@ enum MainMenu {
         window.addItem(.separator())
         item(window, "Show Next Tab", #selector(WorkspaceWindowController.selectNextRepositoryTab(_:)), "}", [.command])
         item(window, "Show Previous Tab", #selector(WorkspaceWindowController.selectPreviousRepositoryTab(_:)), "{", [.command])
+        item(window, "Move Tab to New Window", #selector(WorkspaceWindowController.moveTabOut(_:)), "")
+        item(window, "Merge Workspace Windows", #selector(WorkspaceWindowController.mergeWorkspaceWindows(_:)), "")
         window.addItem(.separator())
         item(window, "Welcome to Twig", #selector(AppDelegate.showWelcome(_:)), "0", [.command, .shift])
         window.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
