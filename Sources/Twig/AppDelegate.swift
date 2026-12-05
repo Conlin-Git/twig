@@ -18,7 +18,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        _ = ShellEnvironment.shared
+        // A login shell may source slow plugins. Git workers share the result,
+        // while AppKit can create the first window immediately.
+        Task.detached(priority: .userInitiated) { _ = ShellEnvironment.shared }
         if Snapshot.runIfRequested() { openedSomething = true; return }
         Updater.shared.checkOnLaunchIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
@@ -58,10 +60,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             var infos: [RepositoryInfo] = []
             var errors: [String] = []
-            for path in request.paths {
+            var seen = Set<URL>()
+            for result in await RepositoryInfo.resolvePaths(request.paths) {
                 do {
-                    let info = try await RepositoryInfo.resolve(path)
-                    if !infos.contains(where: { $0.root == info.root }) { infos.append(info) }
+                    let info = try result.get()
+                    if seen.insert(info.root).inserted { infos.append(info) }
                 } catch {
                     errors.append(error.localizedDescription)
                 }

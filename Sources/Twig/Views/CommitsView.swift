@@ -109,9 +109,9 @@ struct CommitListView: View {
             ScrollViewReader { proxy in
                 ScrollView([.horizontal, .vertical]) {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(zip(repo.commits.indices, repo.commits)), id: \.1.sha) { index, commit in
+                        ForEach(repo.commits) { commit in
                             CommitRow(commit: commit,
-                                      row: index < repo.graph.count ? repo.graph[index] : nil,
+                                      row: repo.commitPositions[commit.sha].flatMap { repo.graph.indices.contains($0) ? repo.graph[$0] : nil },
                                       graphWidth: graphWidth,
                                       maxColumns: graphColumns,
                                       selected: commit.sha == repo.selectedCommitSHA,
@@ -171,7 +171,7 @@ struct CommitListView: View {
     }
 
     private func move(_ offset: Int, _ proxy: ScrollViewProxy) {
-        guard let index = repo.commits.firstIndex(where: { $0.sha == repo.selectedCommitSHA }) else { return }
+        guard let index = repo.selectedCommitSHA.flatMap({ repo.commitPositions[$0] }) else { return }
         let next = min(max(index + offset, 0), repo.commits.count - 1)
         repo.selectHistoryRow(repo.commits[next].sha)
         proxy.scrollTo(repo.commits[next].sha)

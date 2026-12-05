@@ -7,42 +7,108 @@ private func nulFields(_ data: Data) -> [String] {
 /// `git status --porcelain=v1 -z`
 public enum StatusParser {
     public static func parse(_ data: Data) -> WorkingStatus {
-        let fields = nulFields(data)
-        var staged: [FileChange] = [], unstaged: [FileChange] = []
-        var index = 0
-        while index < fields.count {
-            let entry = fields[index].utf8
-            index += 1
-            guard entry.count >= 4 else { continue }
-            let x = Character(UnicodeScalar(entry[entry.startIndex]))
-            let y = Character(UnicodeScalar(entry[entry.index(after: entry.startIndex)]))
-            let path = String(decoding: entry.dropFirst(3), as: UTF8.self)
-            var oldPath: String?
-            if "RC".contains(x) || "RC".contains(y), index < fields.count {
-                oldPath = fields[index]
-                index += 1
+        var entries = nulFields(data).makeIterator()
+        var files = Files()
+        while let entry = entries.next() {
+            let bytes = entry.utf8
+            guard bytes.count >= 4 else { continue }
+            let x = bytes[bytes.startIndex], y = bytes[bytes.index(after: bytes.startIndex)]
+            let oldPath = [x, y].contains(where: { $0 == 82 || $0 == 67 }) ? entries.next() : nil
+            files.add(x, y, path: String(decoding: bytes.dropFirst(3), as: UTF8.self), oldPath: oldPath)
+        }
+        return files.status()
+    }
+
+    /// Porcelain v2 emits NUL-terminated headers before file records when --branch is requested.
+    public struct Snapshot {
+        public let branch: String?
+        public let oid: String?
+        public let records: Data
+
+        public init(_ data: Data) {
+            var start = data.startIndex
+            var branch: String?, oid: String?
+            while start < data.endIndex, data[start] == 35, let end = data[start...].firstIndex(of: 0) {
+                let header = data[start..<end]
+                if header.starts(with: "# branch.head ".utf8) {
+                    branch = String(decoding: header.dropFirst(14), as: UTF8.self)
+                } else if header.starts(with: "# branch.oid ".utf8) {
+                    oid = String(decoding: header.dropFirst(13), as: UTF8.self)
+                }
+                start = end + 1
             }
-            if x == "!" { continue }
-            if x == "?" {
-                unstaged.append(FileChange(path: path, kind: .untracked, staged: false))
-                continue
-            }
-            if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") {
-                unstaged.append(FileChange(path: path, kind: .conflicted, staged: false, conflictCode: String([x, y])))
-                continue
-            }
-            if x != " " {
-                staged.append(FileChange(path: path, oldPath: "RC".contains(x) ? oldPath : nil,
-                                                kind: ChangeKind(code: x), staged: true))
-            }
-            if y != " " {
-                unstaged.append(FileChange(path: path, oldPath: "RC".contains(y) ? oldPath : nil, kind: ChangeKind(code: y), staged: false))
+            self.branch = branch
+            self.oid = oid
+            records = data[start...]
+        }
+
+        public func parseFiles() -> WorkingStatus {
+            records.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var start = 0
+                func next() -> Slice<UnsafeBufferPointer<UInt8>>? {
+                    guard start < bytes.count else { return nil }
+                    let end = bytes[start...].firstIndex(of: 0) ?? bytes.count
+                    defer { start = end + 1 }
+                    return bytes[start..<end]
+                }
+                var files = Files()
+                while let record = next(), let kind = record.first {
+                    if kind == 63 {
+                        files.add(63, 63, path: String(decoding: record.dropFirst(2), as: UTF8.self), oldPath: nil)
+                        continue
+                    }
+                    // Fixed metadata fields end before the path, which can itself contain spaces.
+                    let separators: Int
+                    switch kind {
+                    case 49: separators = 8   // ordinary
+                    case 50: separators = 9   // rename or copy
+                    case 117: separators = 10 // unmerged
+                    default: continue
+                    }
+                    let original = kind == 50 ? next().map { String(decoding: $0, as: UTF8.self) } : nil
+                    guard record.count > 4 else { continue }
+                    var path = record[...]
+                    for _ in 0..<separators {
+                        guard let space = path.firstIndex(of: 32) else { path = path[path.endIndex...]; break }
+                        path = path[(space + 1)...]
+                    }
+                    guard !path.isEmpty else { continue }
+                    files.add(record[record.startIndex + 2], record[record.startIndex + 3],
+                              path: String(decoding: path, as: UTF8.self), oldPath: original)
+                }
+                return files.status()
             }
         }
-        let order: (FileChange, FileChange) -> Bool = { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-        staged.sort(by: order)
-        unstaged.sort(by: order)
-        return WorkingStatus(staged: staged, unstaged: unstaged)
+    }
+
+    private struct Files {
+        var staged = [FileChange]()
+        var unstaged = [FileChange]()
+
+        mutating func add(_ first: UInt8, _ second: UInt8, path: String, oldPath: String?) {
+            let x = Character(UnicodeScalar(first)), y = Character(UnicodeScalar(second))
+            if x == "!" { return }
+            if x == "?" {
+                unstaged.append(FileChange(path: path, kind: .untracked, staged: false))
+            } else if x == "U" || y == "U" || (x == "A" && y == "A") || (x == "D" && y == "D") {
+                unstaged.append(FileChange(path: path, kind: .conflicted, staged: false, conflictCode: String([x, y])))
+            } else {
+                if x != " ", x != "." {
+                    staged.append(FileChange(path: path, oldPath: "RC".contains(x) ? oldPath : nil, kind: ChangeKind(code: x), staged: true))
+                }
+                if y != " ", y != "." {
+                    unstaged.append(FileChange(path: path, oldPath: "RC".contains(y) ? oldPath : nil, kind: ChangeKind(code: y), staged: false))
+                }
+            }
+        }
+
+        mutating func status() -> WorkingStatus {
+            let order: (FileChange, FileChange) -> Bool = { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            staged.sort(by: order)
+            unstaged.sort(by: order)
+            return WorkingStatus(staged: staged, unstaged: unstaged)
+        }
     }
 }
 
@@ -73,6 +139,7 @@ public enum RefParser {
     }
 
     static func track(_ text: String) -> (Int, Int, Bool) {
+        guard !text.isEmpty else { return (0, 0, false) }
         if text == "gone" { return (0, 0, true) }
         var ahead = 0, behind = 0
         for part in text.components(separatedBy: ", ") {
@@ -90,24 +157,56 @@ public enum LogParser {
     public static let format = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b"
 
     public static func parse(_ data: Data, remotes: Set<String>, hiding hidden: Set<String> = []) -> [Commit] {
-        nulFields(data).compactMap { record -> Commit? in
-            let fields = record.trimmingCharacters(in: .newlines).components(separatedBy: "\u{1f}")
-            guard fields.count >= 7, !fields[0].isEmpty else { return nil }
-            return Commit(sha: fields[0],
-                          parents: fields[1].split(separator: " ").map(String.init),
-                          author: fields[2],
-                          email: fields[3],
-                          date: Date(timeIntervalSince1970: TimeInterval(fields[4]) ?? 0),
-                          refs: refLabels(fields[5], remotes: remotes).filter { label in
-                              switch label.kind {
-                              case .head, .local: !hidden.contains("refs/heads/" + label.name)
-                              case .remote: !hidden.contains("refs/remotes/" + label.name)
-                              case .tag: !hidden.contains("refs/tags/" + label.name)
-                              }
-                          },
-                          subject: fields[6],
-                          hasBody: fields.count > 7 && !fields[7...].joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var commits: [Commit] = []
+            var start = 0
+            while start < bytes.count {
+                let end = bytes[start...].firstIndex(of: 0) ?? bytes.count
+                let record = bytes[start..<end]
+                start = end + 1
+                // Seven separators end the fixed fields. A long message body does not
+                // need to be copied just to determine whether the row shows a body.
+                let fields = record.split(separator: 31, maxSplits: 7, omittingEmptySubsequences: false)
+                guard fields.count >= 7 else { continue }
+                func field(_ index: Int) -> String { String(decoding: fields[index], as: UTF8.self) }
+                let sha = String(field(0).unicodeScalars.drop(while: CharacterSet.newlines.contains))
+                guard !sha.isEmpty else { continue }
+                var labels = fields[5].isEmpty ? [] : refLabels(field(5), remotes: remotes)
+                if !hidden.isEmpty {
+                    labels.removeAll { label in
+                        switch label.kind {
+                        case .head, .local: hidden.contains("refs/heads/" + label.name)
+                        case .remote: hidden.contains("refs/remotes/" + label.name)
+                        case .tag: hidden.contains("refs/tags/" + label.name)
+                        }
+                    }
+                }
+                let hasBody = fields.count > 7 && hasMessageText(fields[7])
+                var subject = field(6)
+                if fields.count == 7 {
+                    while let scalar = subject.unicodeScalars.last, CharacterSet.newlines.contains(scalar) {
+                        subject.unicodeScalars.removeLast()
+                    }
+                }
+                commits.append(Commit(sha: sha, parents: fields[1].split(separator: 32).map { String(decoding: $0, as: UTF8.self) },
+                                      author: field(2), email: field(3), date: Date(timeIntervalSince1970: TimeInterval(field(4)) ?? 0),
+                                      refs: labels, subject: subject,
+                                      hasBody: hasBody))
+            }
+            return commits
         }
+    }
+
+    private static func hasMessageText(_ body: Slice<UnsafeBufferPointer<UInt8>>) -> Bool {
+        for byte in body {
+            if byte == 32 || byte == 31 || (9...13).contains(byte) { continue }
+            if byte < 128 { return true }
+            return String(decoding: body, as: UTF8.self).unicodeScalars.contains {
+                $0.value != 31 && !CharacterSet.whitespacesAndNewlines.contains($0)
+            }
+        }
+        return false
     }
 
     public static func refLabels(_ decoration: String, remotes: Set<String>) -> [RefLabel] {
@@ -208,8 +307,14 @@ public enum DiffParser {
             let removedCount = addedStart - removedStart, addedCount = index - addedStart
             guard removedCount == addedCount, removedCount > 0 else { continue }
             for offset in 0..<removedCount {
-                let oldText = lines[removedStart + offset].text, newText = lines[addedStart + offset].text
+                var oldText = lines[removedStart + offset].text, newText = lines[addedStart + offset].text
                 guard oldText.utf8.count <= highlightByteLimit, newText.utf8.count <= highlightByteLimit else { continue }
+                let edges = oldText.withUTF8 { old in newText.withUTF8 { new in asciiChange(old, new) } }
+                if let edges {
+                    lines[removedStart + offset].highlight = edges.old
+                    lines[addedStart + offset].highlight = edges.new
+                    continue
+                }
                 let old = Array(oldText), new = Array(newText)
                 var prefix = 0
                 while prefix < old.count, prefix < new.count, old[prefix] == new[prefix] { prefix += 1 }
@@ -222,6 +327,22 @@ public enum DiffParser {
             }
         }
     }
+
+    /// Printable ASCII has one byte per character. Unicode and control characters
+    /// (including CR/LF graphemes) retain the character-based comparison above.
+    private static func asciiChange(_ old: UnsafeBufferPointer<UInt8>, _ new: UnsafeBufferPointer<UInt8>)
+        -> (old: Range<Int>?, new: Range<Int>?)? {
+        guard old.allSatisfy({ (32..<127).contains($0) }), new.allSatisfy({ (32..<127).contains($0) }) else { return nil }
+        let limit = min(old.count, new.count)
+        var prefix = 0
+        while prefix < limit, old[prefix] == new[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < limit - prefix, old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
+        guard prefix + suffix > 0 else { return (nil, nil) }
+        return (prefix < old.count - suffix ? prefix..<(old.count - suffix) : nil,
+                prefix < new.count - suffix ? prefix..<(new.count - suffix) : nil)
+    }
+
 }
 
 /// 按 LF 字节拆行，管道分块可以落在 CRLF 或多字节 UTF-8 字符中间。

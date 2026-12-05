@@ -275,6 +275,7 @@ private final class ChangeCell: NSTableCellView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         identifier = Self.reuseID
+        label.font = .systemFont(ofSize: 13)
         label.lineBreakMode = .byTruncatingMiddle
         label.maximumNumberOfLines = 1
         addSubview(mark)
@@ -304,7 +305,7 @@ private final class ChangeCell: NSTableCellView {
 
     func display(_ row: FileTreeRow, collapsed: Bool) {
         indent = CGFloat(row.depth) * 14
-        var attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13)]
+        var deleted = false
         switch row.kind {
         case .folder:
             folder = true
@@ -318,9 +319,15 @@ private final class ChangeCell: NSTableCellView {
             mark.contentTintColor = nil
             icon.image = Self.document
             icon.contentTintColor = .secondaryLabelColor
-            if file.kind == .deleted { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+            deleted = file.kind == .deleted
         }
-        label.attributedStringValue = NSAttributedString(string: row.name, attributes: attributes)
+        if deleted {
+            label.attributedStringValue = NSAttributedString(string: row.name, attributes: [
+                .font: NSFont.systemFont(ofSize: 13), .strikethroughStyle: NSUnderlineStyle.single.rawValue
+            ])
+        } else {
+            label.stringValue = row.name
+        }
         needsLayout = true
     }
 

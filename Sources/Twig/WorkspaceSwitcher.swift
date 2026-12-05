@@ -182,8 +182,7 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
             guard let self else { return }
             defer { switching = false }
             do {
-                var infos = [RepositoryInfo]()
-                for path in dest.paths { infos.append(try await RepositoryInfo.resolve(path)) }
+                let infos = try await RepositoryInfo.resolvePaths(dest.paths).map { try $0.get() }
                 guard !Task.isCancelled, tabs == model.repositories.map(\.id),
                       !model.repositories.contains(where: \.isBusy), catalog.entries.contains(where: { $0.id == id }) else { return }
                 saveTabs(model.repositories, selectedID: model.selectedID)

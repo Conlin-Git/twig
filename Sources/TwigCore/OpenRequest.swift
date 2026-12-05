@@ -81,6 +81,35 @@ public struct RepositoryInfo: Hashable, Sendable {
         }
     }
 
+    /// Resolve a workspace with bounded Git concurrency and keep both tab and error order.
+    public static func resolvePaths(_ paths: [String]) async -> [Result<RepositoryInfo, Error>] {
+        @Sendable func lookup(_ path: String) async -> Result<RepositoryInfo, Error> {
+            do {
+                try Task.checkCancellation()
+                return .success(try await resolve(path))
+            } catch { return .failure(error) }
+        }
+        guard paths.count > 1 else {
+            if let path = paths.first { return [await lookup(path)] }
+            return []
+        }
+        return await withTaskGroup(of: (String, Result<RepositoryInfo, Error>).self) { group in
+            var completed: [String: Result<RepositoryInfo, Error>] = [:]
+            var scheduled = Set<String>()
+            var pending = 0
+            for path in paths where scheduled.insert(path).inserted {
+                if pending == 4, let (key, result) = await group.next() {
+                    completed[key] = result
+                    pending -= 1
+                }
+                group.addTask { (path, await lookup(path)) }
+                pending += 1
+            }
+            for await (key, result) in group { completed[key] = result }
+            return paths.map { completed[$0] ?? .failure(CancellationError()) }
+        }
+    }
+
     public static func resolve(_ path: String) async throws -> RepositoryInfo {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {

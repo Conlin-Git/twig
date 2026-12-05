@@ -75,7 +75,7 @@ struct DiffView: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    DiffHunkButtons(hunks: lines.compactMap { $0.kind == .hunk ? $0.id : nil }, topLine: $topLine) { id in
+                    DiffHunkButtons(lines: lines, topLine: $topLine) { id in
                         proxy.scrollTo(id, anchor: .topLeading)
                     }
                     HStack(spacing: 5) {
@@ -331,20 +331,39 @@ private struct HunkHeading: View {
 }
 
 private struct DiffHunkButtons: View {
-    let hunks: [Int]
+    let lines: [DiffLine]
+    @State private var hunks: [Int] = []
     @Binding var topLine: Int?
     let jump: (Int) -> Void
 
     var body: some View {
+        let current = topLine ?? 0
+        let next = hunks.partitionIndex(after: current)
+        let previous = next - (next > 0 && hunks[next - 1] == current ? 2 : 1)
         HStack(spacing: 0) {
-            button("Go to previous change", "chevron.up", hunks.last { $0 < (topLine ?? 0) })
-            button("Go to next change", "chevron.down", hunks.first { $0 > (topLine ?? 0) })
+            button("Go to previous change", "chevron.up", previous >= 0 ? hunks[previous] : nil)
+            button("Go to next change", "chevron.down", next < hunks.count ? hunks[next] : nil)
+        }
+        .onChange(of: lines, initial: true) {
+            hunks = lines.compactMap { $0.kind == .hunk ? $0.id : nil }
         }
     }
 
     private func button(_ title: String, _ icon: String, _ id: Int?) -> some View {
         Button { if let id { jump(id) } } label: { Image(systemName: icon).font(.system(size: 10)).frame(width: 18, height: 19) }
             .buttonStyle(.plain).disabled(id == nil).accessibilityLabel(title).help(title)
+    }
+}
+
+private extension Array where Element == Int {
+    /// The first heading strictly below the current row, or endIndex.
+    func partitionIndex(after row: Int) -> Int {
+        var low = startIndex, high = endIndex
+        while low < high {
+            let mid = low + (high - low) / 2
+            if self[mid] <= row { low = mid + 1 } else { high = mid }
+        }
+        return low
     }
 }
 

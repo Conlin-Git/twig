@@ -49,10 +49,12 @@ final class RepositoryRefreshTests: XCTestCase {
         let model = workspace.repositories[1]
         try await eventually { model.status.unstaged.count == 1 && workspace.selected?.loaded == true }
         XCTAssertEqual(model.headBranch, "linked")
+        XCTAssertTrue(model.unstagedRows.isEmpty)
         XCTAssertFalse(model.loaded)
         XCTAssertTrue(model.commits.isEmpty)
         workspace.select(model.id)
         try await eventually { model.loaded && model.commits.count == 1 }
+        XCTAssertEqual(model.unstagedRows.count, 1)
         try await Git.run(["-c", "tag.gpgSign=false", "tag", "shared-tag"], in: root)
         try await eventually { model.tags.contains { $0.name == "shared-tag" } }
         let file = try XCTUnwrap(model.status.unstaged.first)

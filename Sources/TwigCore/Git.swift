@@ -146,7 +146,17 @@ public enum Git {
         process.standardError = error
         let inputPipe = input == nil ? nil : Pipe()
         process.standardInput = inputPipe ?? FileHandle.nullDevice
-        try process.run()
+        // Both pipes can finish before Foundation publishes the exit status.
+        // Wake this worker on termination instead of spinning a worker run loop.
+        let group = DispatchGroup()
+        group.enter()
+        process.terminationHandler = { _ in group.leave() }
+        do {
+            try process.run()
+        } catch {
+            group.leave()
+            throw error
+        }
         if let inputPipe, let input {
             DispatchQueue.global().async {
                 inputPipe.fileHandleForWriting.write(Data(input.utf8))
@@ -154,7 +164,6 @@ public enum Git {
             }
         }
         let errorBuffer = LockedData()
-        let group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async {
             errorBuffer.set(error.fileHandleForReading.readDataToEndOfFile())
@@ -162,7 +171,6 @@ public enum Git {
         }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         group.wait()
-        process.waitUntilExit()
         let errorText = errorBuffer.string
         let result = GitOutput(status: process.terminationStatus, data: data, errorText: errorText)
         activityLog?.append(arguments: arguments, result: result, readOnly: readOnly)

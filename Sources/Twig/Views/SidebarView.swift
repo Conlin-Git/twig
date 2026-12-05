@@ -19,11 +19,13 @@ struct SidebarContainer: View {
             ZStack {
                 ForEach(workspace.repositories) { repo in
                     let selected = repo.id == workspace.selectedID
-                    SidebarView(repo: repo)
-                        .opacity(selected ? 1 : 0)
-                        .zIndex(selected ? 1 : 0)
-                        .allowsHitTesting(selected)
-                        .accessibilityHidden(!selected)
+                    if selected || repo.hasBeenActive {
+                        SidebarView(repo: repo)
+                            .opacity(selected ? 1 : 0)
+                            .zIndex(selected ? 1 : 0)
+                            .allowsHitTesting(selected)
+                            .accessibilityHidden(!selected)
+                    }
                 }
             }
         }
@@ -233,10 +235,10 @@ struct SidebarView: View {
             }
             if filter.isEmpty {
                 DisclosureGroup(isExpanded: $branchesExpanded) {
-                    ForEach(BranchTree.local(repo.branches)) { BranchNodeView(node: $0, repo: repo) }
+                    ForEach(repo.localBranchTree) { BranchNodeView(node: $0, repo: repo) }
                 } label: { groupTitle("Branches") }
                 DisclosureGroup(isExpanded: $remotesExpanded) {
-                    ForEach(BranchTree.remotes(repo.branches, remotes: repo.remotes)) { BranchNodeView(node: $0, repo: repo) }
+                    ForEach(repo.remoteBranchTree) { BranchNodeView(node: $0, repo: repo) }
                 } label: { groupTitle("Remotes").contextMenu { Button("Add New Remote…") { repo.sheet = .remote(nil) } } }
                 DisclosureGroup(isExpanded: $tagsExpanded) {
                     ForEach(repo.tags) { TagRow(tag: $0).tag($0.id) }

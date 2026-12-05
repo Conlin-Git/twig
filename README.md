@@ -110,4 +110,10 @@ swift test                    # 运行常规测试
 TWIG_STRESS=1 swift test -c release --filter LargeRepositoryTests
 ```
 
+性能基准在临时仓库中创建 1,001 个本地分支和 800 个未跟踪文件，测量打开仓库、刷新、读取侧栏、解析多个路径、折叠合并历史以及解析日志和 diff 的耗时。每项运行五次，输出中位数（毫秒）。本轮测量数据、环境和范围见[性能对照报告](docs/performance.md)。
+
+```sh
+TWIG_BENCH=1 swift test -c release --filter PerformanceScenarios
+```
+
 维护者发布新版时，先更新 `Resources/Info.plist` 中的 `CFBundleShortVersionString`，提交并推送，再执行 [发布脚本](scripts/release.sh)。脚本会为该版本创建 GitHub Release，附上供手动安装的 DMG 和供应用内更新的 ZIP。

@@ -213,28 +213,35 @@ public enum MergeCollapse {
     /// `commits` 须为 `git log --date-order` 顺序（子提交总在父提交之前）；`protected` 中的提交（如 HEAD）不隐藏。
     public static func hiddenCommits(in commits: [Commit], collapsed: Set<String>, protected: Set<String> = []) -> Set<String> {
         guard !collapsed.isEmpty else { return [] }
-        var parents: [String: [String]] = [:]
-        var children: [String: [String]] = [:]
+        var positions: [String: Int] = [:]
+        positions.reserveCapacity(commits.count)
+        for i in commits.indices { positions[commits[i].sha] = i }
+        var visibleChildren = Array(repeating: 0, count: commits.count)
         for commit in commits {
-            parents[commit.sha] = commit.parents
-            for parent in commit.parents { children[parent, default: []].append(commit.sha) }
-        }
-        func ancestors(_ start: [String]) -> Set<String> {
-            var seen = Set<String>()
-            var stack = start.filter { parents[$0] != nil }
-            while let sha = stack.popLast() {
-                guard seen.insert(sha).inserted else { continue }
-                stack += (parents[sha] ?? []).filter { parents[$0] != nil && !seen.contains($0) }
+            for parent in commit.parents {
+                if let i = positions[parent] { visibleChildren[i] += 1 }
             }
-            return seen
         }
         var hidden = Set<String>()
-        for merge in commits where collapsed.contains(merge.sha) && merge.parents.count > 1 && !hidden.contains(merge.sha) {
-            let candidates = ancestors(Array(merge.parents.dropFirst())).subtracting(ancestors([merge.parents[0]]))
-            for commit in commits where candidates.contains(commit.sha) && !protected.contains(commit.sha) {
-                let kids = children[commit.sha] ?? []
-                if kids.allSatisfy({ $0 == merge.sha || hidden.contains($0) }) { hidden.insert(commit.sha) }
+        var pending: [Int] = []
+        for merge in commits where merge.parents.count > 1 && collapsed.contains(merge.sha) && !hidden.contains(merge.sha) {
+            // Ignore only this merge's side edges. An ancestor shared with its first
+            // parent or another visible branch still has an incoming visible edge.
+            let side = merge.parents.dropFirst().compactMap { $0 == merge.parents[0] ? nil : positions[$0] }
+            for i in side {
+                visibleChildren[i] -= 1
+                if visibleChildren[i] == 0 { pending.append(i) }
             }
+            while let i = pending.popLast() {
+                let node = commits[i]
+                guard !protected.contains(node.sha), hidden.insert(node.sha).inserted else { continue }
+                for parent in node.parents {
+                    guard let j = positions[parent] else { continue }
+                    visibleChildren[j] -= 1
+                    if visibleChildren[j] == 0 { pending.append(j) }
+                }
+            }
+            for i in side { visibleChildren[i] += 1 }
         }
         return hidden
     }
