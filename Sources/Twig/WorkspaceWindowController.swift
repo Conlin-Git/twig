@@ -12,7 +12,7 @@ extension NSToolbarItem.Identifier {
     static let stash = Self("twig.stash")
     static let branch = Self("twig.branch")
     static let openIn = Self("twig.openIn")
-    static let actionSpacing = Self("twig.actionSpacing")
+    static let repositoryActions = Self("twig.repositoryActions")
     static let workspaces = Self("twig.workspaces")
 }
 
@@ -25,6 +25,9 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     private lazy var workspaceSwitcher = WorkspaceSwitcher(.workspaces, owner: self)
     private var cancellables: Set<AnyCancellable> = []
     private var repoCancellable: AnyCancellable?
+    private weak var sidebarItem: NSSplitViewItem?
+    /// NSToolbar 在侧栏分隔之后的第一个项前留出的边距，左侧按钮组按它换算成相对侧栏右缘的位置。
+    static let toolbarLeadingInset: CGFloat = 13
 
     static var frontmost: WorkspaceWindowController? {
         NSApp.orderedWindows.lazy.compactMap { $0.windowController as? WorkspaceWindowController }.first
@@ -53,6 +56,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         sidebar.minimumThickness = 220
         sidebar.maximumThickness = 460
         sidebar.canCollapse = true
+        sidebarItem = sidebar
         let contentHost = NSHostingController(rootView: WorkspaceContentView(workspace: workspace) { [weak self] in
             self?.newWindowForTab(nil)
         })
@@ -66,6 +70,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         window.contentViewController = split
         window.titleVisibility = .hidden
         window.toolbarStyle = .unified
+        // Fork 的工具栏和标签栏之间没有分隔线（浅色外观下系统默认会画一条）。
+        window.titlebarSeparatorStyle = .none
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 980, height: 600)
         window.isReleasedWhenClosed = false
@@ -96,6 +102,13 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private var selected: RepositoryModel? { workspace.selected }
+
+    /// 侧栏右缘在窗口中的横坐标；侧栏收起时为 0。
+    private var sidebarMaxX: CGFloat {
+        guard let item = sidebarItem, !item.isCollapsed, item.viewController.isViewLoaded else { return 0 }
+        let view = item.viewController.view
+        return view.convert(view.bounds, to: nil).maxX
+    }
 
     private func bindSelectedRepository() {
         defer { window?.toolbar?.validateVisibleItems() }
@@ -366,7 +379,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     // MARK: - NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarTrackingSeparator, .flexibleSpace, .quickLaunch, .fetch, .pull, .push, .stash, .activity, .branch, .actionSpacing, .openIn, .workspaces, .flexibleSpace]
+        // 与 Fork 一致：左侧按钮紧随侧栏，仓库框在侧栏右侧区域居中、Branch 紧跟其后（同在 activity 项内），Open in / Home 靠窗口右缘。
+        [.sidebarTrackingSeparator, .repositoryActions, .activity, .openIn, .workspaces]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -376,38 +390,30 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch identifier {
-        case .quickLaunch:
-            let item = button(identifier, "Quick Launch", NSImage(systemSymbolName: "folder", accessibilityDescription: nil)!, #selector(showQuickLaunch(_:)), "Quick Launch")
-            item.visibilityPriority = .low
-            return ToolbarActionView.toolbarItem(for: item)
-        case .stash, .branch:
-            let action = RepositoryActionToolbarItem(identifier == .stash ? .stash : .branch,
-                                                     identifier: identifier, controller: self)
-            return ToolbarActionView.toolbarItem(for: action)
-        case .actionSpacing:
-            let item = NSToolbarItem(itemIdentifier: identifier)
-            let space = NSView()
-            space.translatesAutoresizingMaskIntoConstraints = false
-            space.widthAnchor.constraint(equalToConstant: 1).isActive = true
-            space.setAccessibilityElement(false)
-            item.view = space
-            item.visibilityPriority = .low
-            return item
-        case .openIn: return ToolbarActionView.toolbarItem(for: OpenInToolbarItem(identifier, workspace: workspace))
-        case .workspaces: return ToolbarActionView.toolbarItem(for: workspaceSwitcher)
-        case .fetch: return ToolbarActionView.toolbarItem(for: button(identifier, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch (⇧⌘F)"))
-        case .pull: return ToolbarActionView.toolbarItem(for: button(identifier, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)"))
-        case .push: return ToolbarActionView.toolbarItem(for: button(identifier, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)"))
+        case .repositoryActions:
+            let quickLaunch = button(.quickLaunch, "Quick Launch", NSImage(systemSymbolName: "folder", accessibilityDescription: nil)!, #selector(showQuickLaunch(_:)), "Quick Launch")
+            let stash = RepositoryActionToolbarItem(.stash, identifier: .stash, controller: self)
+            // 位置取自 Fork（相对侧栏右缘）：Quick Launch 图标中心 46，Fetch | Pull | Push 为 46 宽的分段，Stash 52 宽。
+            let x = -Self.toolbarLeadingInset
+            return ToolbarActionView.clusterItem(identifier, label: "Repository Actions", slots: [
+                .init(source: quickLaunch, x: x + 23, width: 46),
+                .init(source: button(.fetch, "Fetch", ToolbarIcons.fetch, #selector(fetch(_:)), "Fetch (⇧⌘F)"), x: x + 100, width: 46),
+                .init(source: button(.pull, "Pull", ToolbarIcons.pull, #selector(pull(_:)), "Pull (⇧⌘L)"), x: x + 147, width: 45, separatorBefore: true),
+                .init(source: button(.push, "Push", ToolbarIcons.push, #selector(push(_:)), "Push (⇧⌘P)"), x: x + 193, width: 46, separatorBefore: true),
+                .init(source: stash, x: x + 253, width: 52)
+            ])
+        // Fork 右侧最后两个按钮的位置：图标中心距窗口右缘约 89 和 37。
+        case .openIn: return ToolbarActionView.toolbarItem(for: OpenInToolbarItem(identifier, workspace: workspace), width: 45)
+        case .workspaces: return ToolbarActionView.toolbarItem(for: workspaceSwitcher, width: 46)
         case .activity:
-            let item = NSToolbarItem(itemIdentifier: identifier)
             let host = NSHostingView(rootView: ActivityView(workspace: workspace))
             host.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([host.widthAnchor.constraint(equalToConstant: 214),
-                                         host.heightAnchor.constraint(equalToConstant: 40)])
-            item.view = host
-            item.label = ""
-            item.visibilityPriority = .high
-            return item
+            let branch = RepositoryActionToolbarItem(.branch, identifier: .branch, controller: self)
+            return ToolbarActionView.centeredItem(identifier, card: host, cardSize: NSSize(width: 300, height: 40),
+                                                  trailing: branch) { [weak self] window in
+                guard let self else { return nil }
+                return (sidebarMaxX + window.frame.width) / 2
+            }
         default:
             return nil
         }

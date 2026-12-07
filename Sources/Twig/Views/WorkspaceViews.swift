@@ -102,21 +102,25 @@ struct TabBarView: View {
     let onAdd: () -> Void
 
     var body: some View {
-        // Fork 的标签：每个标签是独立的胶囊，选中的更亮并带细边框；右侧是圆形 + 按钮。
-        HStack(spacing: 6) {
+        // Fork（macOS 原生窗口标签）：标签高 24、等分宽度、间隔 1，选中的是带细边框的胶囊，未选中的没有底色；
+        // 右侧是 30 点的圆形 + 按钮。标题放不下时保持标题宽度，可横向滚动。
+        HStack(spacing: 5) {
             GeometryReader { geometry in
+                let count = CGFloat(max(workspace.repositories.count, 1))
+                let equalWidth = max(0, (geometry.size.width - (count - 1) * Self.spacing) / count)
                 ScrollViewReader { reader in
                     ScrollView(.horizontal) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Self.spacing) {
                             ForEach(workspace.repositories) { repo in
                                 RepositoryTab(repo: repo, selected: repo.id == workspace.selectedID,
+                                              minWidth: equalWidth,
                                               onSelect: { workspace.select(repo.id) },
                                               onClose: { close(repo.id) },
                                               onCloseOthers: { workspace.closeOthers(repo.id) })
                                     .id(repo.id)
                             }
                         }
-                        .frame(minWidth: geometry.size.width)
+                        .frame(minWidth: geometry.size.width, alignment: .leading)
                         .background(WheelHorizontalScroll())
                     }
                     .scrollIndicators(.never)
@@ -125,20 +129,28 @@ struct TabBarView: View {
                     }
                 }
             }
-            .frame(height: 26)
+            .frame(height: Self.tabHeight)
             Button(action: onAdd) {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .regular))
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(Color.primary.opacity(0.08)))
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(Color.primary.opacity(0.05)))
+                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .padding(.vertical, -3)
             .help("Open repository in a new tab (⌘T)")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.leading, 9)
+        .padding(.trailing, 7)
+        .padding(.top, 2)
+        .padding(.bottom, 9)
         .tabDropTarget(workspace, shape: Rectangle())
     }
+
+    static let tabHeight: CGFloat = 24
+    private static let spacing: CGFloat = 1
 
     private func close(_ id: UUID) {
         workspace.close(id)
@@ -185,6 +197,7 @@ private struct WheelHorizontalScroll: NSViewRepresentable {
 private struct RepositoryTab: View {
     @ObservedObject var repo: RepositoryModel
     let selected: Bool
+    let minWidth: CGFloat
     let onSelect: () -> Void
     let onClose: () -> Void
     let onCloseOthers: () -> Void
@@ -192,23 +205,28 @@ private struct RepositoryTab: View {
     @State private var hovering = false
 
     private var selectedBackground: Color { activeState == .inactive ? Palette.selection : Palette.activeTab }
+    private var background: Color {
+        if selected { return selectedBackground }
+        return hovering ? Color.primary.opacity(0.05) : .clear
+    }
 
     var body: some View {
         Text(repo.info.tabTitle)
-            .font(.system(size: 12))
+            .font(.system(size: 12, weight: selected ? .semibold : .regular))
             .foregroundStyle(selected ? .primary : .secondary)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 26)
-            .frame(maxWidth: .infinity)
-            .frame(height: 26)
+            .frame(minWidth: minWidth)
+            .frame(height: TabBarView.tabHeight)
             .overlay {
-                HStack {
+                // Fork：关闭按钮距左缘 4 点（18 点见方），本地修改圆点中心距右缘 10 点。
+                HStack(spacing: 0) {
                     if hovering {
                         Button(action: onClose) {
                             Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 16, height: 16)
+                                .frame(width: 18, height: 18)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -216,14 +234,15 @@ private struct RepositoryTab: View {
                     }
                     Spacer()
                     if repo.isBusy {
-                        ProgressView().controlSize(.mini)
+                        ProgressView().controlSize(.mini).padding(.trailing, 2)
                     } else if repo.status.changedPathCount > 0 {
-                        Circle().fill(Color.primary.opacity(0.75)).frame(width: 9, height: 9).help("Has local changes")
+                        Circle().fill(Color.primary.opacity(0.75)).frame(width: 9, height: 9)
+                            .padding(.trailing, 1.5).help("Has local changes")
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 4)
             }
-            .background(Capsule().fill(selected ? selectedBackground : Color.primary.opacity(0.05)))
+            .background(Capsule().fill(background))
             .overlay(Capsule().stroke(Color.primary.opacity(selected ? 0.18 : 0), lineWidth: 1))
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
@@ -261,7 +280,6 @@ struct ActivityView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 4).fill(Palette.repositoryCard))
         .tabDropTarget(workspace, shape: RoundedRectangle(cornerRadius: 4))
-        .padding(.leading, 10)
     }
 }
 
