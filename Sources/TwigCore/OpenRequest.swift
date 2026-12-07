@@ -52,6 +52,8 @@ public struct RepositoryInfo: Hashable, Sendable {
     public let name: String
     /// 标签标题：普通仓库为目录名，git worktree 为 “主仓库: 工作树”。
     public let title: String
+    /// 仓库标签上显示的名称：普通仓库为目录名，git worktree 只显示主仓库名。
+    public let tabTitle: String
 
     public enum ResolveError: LocalizedError {
         case notFound(String)
@@ -76,8 +78,10 @@ public struct RepositoryInfo: Hashable, Sendable {
                 : commonDirectory.lastPathComponent
             if main.hasSuffix(".git") { main = String(main.dropLast(4)) }
             title = "\(main): \(name)"
+            tabTitle = main
         } else {
             title = name
+            tabTitle = name
         }
     }
 

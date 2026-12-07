@@ -117,8 +117,9 @@ struct TabBarView: View {
                             }
                         }
                         .frame(minWidth: geometry.size.width)
-                        .background(OverlayScrollStyle())
+                        .background(WheelHorizontalScroll())
                     }
+                    .scrollIndicators(.never)
                     .onChange(of: workspace.selectedID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
@@ -145,6 +146,42 @@ struct TabBarView: View {
     }
 }
 
+/// 标签栏溢出时不显示滚动条，鼠标滚轮的纵向滚动转为横向滚动。
+private struct WheelHorizontalScroll: NSViewRepresentable {
+    final class Marker: NSView {
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self else { return event }
+                return self.scrollHorizontally(event) ? nil : event
+            }
+        }
+
+        private func scrollHorizontally(_ event: NSEvent) -> Bool {
+            guard event.window === window, let scroll = enclosingScrollView,
+                  abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX),
+                  scroll.bounds.contains(scroll.convert(event.locationInWindow, from: nil)) else { return false }
+            let clip = scroll.contentView
+            let maxX = clip.documentRect.width - clip.bounds.width
+            guard maxX > 0 else { return false }
+            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 16
+            var origin = clip.bounds.origin
+            origin.x = min(max(origin.x - delta, 0), maxX)
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {}
+}
+
 private struct RepositoryTab: View {
     @ObservedObject var repo: RepositoryModel
     let selected: Bool
@@ -157,7 +194,7 @@ private struct RepositoryTab: View {
     private var selectedBackground: Color { activeState == .inactive ? Palette.selection : Palette.activeTab }
 
     var body: some View {
-        Text(repo.info.title)
+        Text(repo.info.tabTitle)
             .font(.system(size: 12))
             .foregroundStyle(selected ? .primary : .secondary)
             .lineLimit(1)
