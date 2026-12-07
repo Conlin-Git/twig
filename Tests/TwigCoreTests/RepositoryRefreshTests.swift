@@ -63,7 +63,8 @@ final class RepositoryRefreshTests: XCTestCase {
         try Data("two".utf8).write(to: linked.appendingPathComponent("changes.txt"))
         try await eventually { model.changeDiff.contains { $0.text == "two" } }
         var diffUpdates = 0
-        let observation = model.$changeDiff.dropFirst().sink { _ in diffUpdates += 1 }
+        // 选中文件与 diff 改由 changeSelectionSignal 通知；无关文件变化时不应发出。
+        let observation = model.changeSelectionSignal.objectWillChange.sink { _ in diffUpdates += 1 }
         defer { observation.cancel() }
         try Data().write(to: linked.appendingPathComponent("other.txt"))
         try await eventually { model.status.unstaged.count == 2 }

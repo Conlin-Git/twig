@@ -3,6 +3,7 @@ import TwigCore
 
 struct HistorySearchSidebar: View {
     @ObservedObject var repo: RepositoryModel
+    @ObservedObject var selection: ChangeSignal
     @State private var field = HistorySearch.Field.message
     @State private var query = ""
     @State private var submitted = ""

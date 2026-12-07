@@ -56,12 +56,15 @@ struct RevisionComparisonSheet: View {
                         .tag(file.id)
                     }
                     .listStyle(.sidebar).frame(minWidth: 170, idealWidth: 240)
-                    if let file = result.files.first(where: { $0.id == selection }) {
-                        RevisionDiff(source: FileDiffSource(file, scope: .revisions(base: result.base, tip: result.tip),
-                                                            in: repo.directory))
-                            .frame(minWidth: 380)
-                    } else {
-                        Text("Select a file").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
+                    ZStack {
+                        if let file = result.files.first(where: { $0.id == selection }) {
+                            RevisionDiff(source: FileDiffSource(file, scope: .revisions(base: result.base, tip: result.tip),
+                                                                in: repo.directory))
+                                .frame(minWidth: 380)
+                        } else {
+                            Text("Select a file").frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     }
                 }
             } else {

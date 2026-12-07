@@ -2,6 +2,10 @@ import AppKit
 import Combine
 import TwigCore
 
+/// 只用来通知界面刷新的信号。点选提交、文件这类高频状态不经过仓库模型的 objectWillChange，
+/// 侧栏（上千个分支、标签）、标签栏和工具栏就不会随每次点选整体重算。
+final class ChangeSignal: ObservableObject {}
+
 /// 单个仓库标签的全部状态与 git 操作。
 @MainActor
 final class RepositoryModel: ObservableObject, Identifiable {
@@ -128,6 +132,14 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     let id = UUID()
     let info: RepositoryInfo
+    /// 历史列表选中行与滚动目标（selectedCommitSHA、scrollTarget）。
+    let historySelectionSignal = ChangeSignal()
+    /// 提交详情（commitDetail、selectedCommitFileID、commitFileDiff）。
+    let commitDetailSignal = ChangeSignal()
+    /// Local Changes 选中文件与其 diff（selectedChangeIDs、changeDiff）。
+    let changeSelectionSignal = ChangeSignal()
+    /// 侧栏自己的过滤词、展开的文件夹和选中行（branchFilter、expandedNodes、sidebarSelection）。
+    let sidebarSignal = ChangeSignal()
 
     @Published var section: Section = .changes {
         didSet {
@@ -150,9 +162,12 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var headSHA: String?
     @Published private(set) var loaded = false
 
-    @Published var selectedChangeIDs: Set<String> = [] { didSet { if oldValue != selectedChangeIDs { reloadChangeDiff() } } }
+    var selectedChangeIDs: Set<String> = [] {
+        willSet { if newValue != selectedChangeIDs { changeSelectionSignal.objectWillChange.send() } }
+        didSet { if oldValue != selectedChangeIDs { reloadChangeDiff() } }
+    }
     private(set) var changeDiffSource: FileDiffSource?
-    @Published private(set) var changeDiff: [DiffLine] = []
+    private(set) var changeDiff: [DiffLine] = [] { willSet { changeSelectionSignal.objectWillChange.send() } }
     @Published var collapsedFolders: Set<String> = [] {
         didSet {
             let changed = oldValue.symmetricDifference(collapsedFolders)
@@ -207,20 +222,37 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private var historyGeneration = 0
     private var pendingCommit: String?
     enum DetailMode { case commit, changes, tree }
-    @Published var detailMode = DetailMode.changes
+    /// Commit / Changes / File Tree 标签只影响详情区（commitDetailSignal）。
+    var detailMode = DetailMode.changes {
+        willSet { if newValue != detailMode { commitDetailSignal.objectWillChange.send() } }
+    }
     @Published var detailsCollapsed = false
     /// 当前分支（HEAD）可到达的提交；HEAD 不在已加载提交中时为 nil，此时全部按本分支显示。
     @Published private(set) var currentBranchCommits: Set<String>?
     @Published private(set) var graph: [GraphRow] = []
     @Published private(set) var graphWidth = 1
-    @Published var selectedCommitSHA: String? { didSet { if oldValue != selectedCommitSHA, section == .commits { reloadCommitDetail() } } }
-    @Published private(set) var commitDetail: CommitDetail?
+    var selectedCommitSHA: String? {
+        willSet { if newValue != selectedCommitSHA { historySelectionSignal.objectWillChange.send() } }
+        didSet { if oldValue != selectedCommitSHA, section == .commits { reloadCommitDetail() } }
+    }
+    private(set) var commitDetail: CommitDetail? { willSet { commitDetailSignal.objectWillChange.send() } }
+    /// 新提交的详情超过一小段时间仍未读完；此前详情区继续显示上一个提交，避免每次点选都闪一下加载圈。
+    private(set) var commitDetailSlow = false {
+        willSet { if newValue != commitDetailSlow { commitDetailSignal.objectWillChange.send() } }
+    }
     /// 提交详情文件树中收起的文件夹；切换到其他提交时重置。
     private(set) var collapsedCommitFolders: Set<String> = []
-    @Published var selectedCommitFileID: String? { didSet { if oldValue != selectedCommitFileID { reloadCommitFileDiff() } } }
+    var selectedCommitFileID: String? {
+        willSet { if newValue != selectedCommitFileID { commitDetailSignal.objectWillChange.send() } }
+        didSet { if oldValue != selectedCommitFileID, !applyingCommitDetail { reloadCommitFileDiff() } }
+    }
+    /// 详情与首个文件的 diff 一起写入时，不再单独触发一次 diff 读取。
+    private var applyingCommitDetail = false
     private(set) var commitDiffSource: FileDiffSource?
-    @Published private(set) var commitFileDiff: [DiffLine] = []
-    @Published var scrollTarget: String?
+    private(set) var commitFileDiff: [DiffLine] = [] { willSet { commitDetailSignal.objectWillChange.send() } }
+    var scrollTarget: String? {
+        willSet { if newValue != scrollTarget { historySelectionSignal.objectWillChange.send() } }
+    }
 
     @Published var commitSubject = ""
     @Published var commitDescription = ""
@@ -235,15 +267,21 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
     @Published var failure: Failure?
     @Published var sheet: Sheet?
-    @Published var branchFilter = ""
+    var branchFilter = "" {
+        willSet { if newValue != branchFilter { sidebarSignal.objectWillChange.send() } }
+    }
     /// 提交列表的分支过滤（完整引用名，按加入顺序）；为空时显示全部提交。
     @Published private(set) var filteredRefs: [String] = []
     @Published private(set) var referencePreferences: ReferencePreferences
     private let referenceDefaults: UserDefaults
     private let referenceKey: String
     private var referenceObserver: AnyCancellable?
-    @Published var expandedNodes: Set<String> = []
-    @Published var sidebarSelection: String?
+    var expandedNodes: Set<String> = [] {
+        willSet { if newValue != expandedNodes { sidebarSignal.objectWillChange.send() } }
+    }
+    var sidebarSelection: String? {
+        willSet { if newValue != sidebarSelection { sidebarSignal.objectWillChange.send() } }
+    }
 
     private(set) var hasBeenActive = false
     var isActive = false {
@@ -443,9 +481,17 @@ final class RepositoryModel: ObservableObject, Identifiable {
             if kept != selectedChangeIDs { selectedChangeIDs = kept }
             else if selectedChange != nil, batch.contains(.selectedDiff) || previousSelection != selectedChange { reloadChangeDiff() }
         }
-        if let newTags = (await tagsOutput).map({ TagParser.parse($0.text) }), tags != newTags { tags = newTags; historyDirty = true }
-        if let newStashes = (await stashOutput).map({ StashParser.parse($0.text) }), stashes != newStashes { stashes = newStashes }
-        if let trees = (await worktreeOutput).map({ WorktreeParser.parse($0.data) }), worktrees != trees { worktrees = trees }
+        // 窗口每次激活都会刷新；几百个标签的解析和比较放到后台，不占用主线程。
+        let tagsResult = await tagsOutput, stashResult = await stashOutput, worktreeResult = await worktreeOutput
+        let previousTags = tags
+        let (newTags, newStashes, trees) = await Task.detached(priority: .userInitiated) {
+            (tagsResult.map { TagParser.parse($0.text) }.flatMap { $0 == previousTags ? nil : $0 },
+             stashResult.map { StashParser.parse($0.text) },
+             worktreeResult.map { WorktreeParser.parse($0.data) })
+        }.value
+        if let newTags, tags != newTags { tags = newTags; historyDirty = true }
+        if let newStashes, stashes != newStashes { stashes = newStashes }
+        if let trees, worktrees != trees { worktrees = trees }
         if let refsData { lastBranchData = refsData }
         if newBranches != nil || (newRemotes != nil && newRemotes != remotes) {
             let updatedBranches = newBranches ?? branches
@@ -793,10 +839,22 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     private func reloadCommitDetail() {
         detailTask?.cancel()
-        guard let commit = selectedCommit else { commitDetail = nil; selectedCommitFileID = nil; return }
+        fileDiffTask?.cancel()
+        guard let commit = selectedCommit else {
+            commitDetailSlow = false
+            commitDetail = nil
+            selectedCommitFileID = nil
+            return
+        }
         let dir = directory
-        if commit.sha != commitDetail?.commit.sha { collapsedCommitFolders = [] }
+        let previousFileID = selectedCommitFileID
         detailTask = Task {
+            // 读取一般只要几十毫秒：先保留上一个提交的详情，超过 250ms 才换成加载圈。
+            let slow = Task {
+                try? await Task.sleep(for: .milliseconds(250))
+                if !Task.isCancelled { self.commitDetailSlow = true }
+            }
+            defer { slow.cancel() }
             async let files = try? Git.run(["show", "--format=", "--name-status", "-z", "-M", "--diff-merges=first-parent", commit.sha],
                                            in: dir, readOnly: true)
             async let body = try? Git.run(["show", "-s", "--format=%B%x1f%cn%x1f%ct", commit.sha], in: dir, readOnly: true)
@@ -806,16 +864,24 @@ final class RepositoryModel: ObservableObject, Identifiable {
                 let parsed = filesData.map { NameStatusParser.parse($0) } ?? []
                 return (parsed, FileTree.rows(for: parsed))
             }.value
+            // 要显示的文件 diff 与文件列表一起读好，界面只刷新一次，不再先出空 diff 再补上。
+            let file = parsedFiles.first { $0.id == previousFileID } ?? parsedFiles.first
+            let source = file.map { FileDiffSource($0, scope: .commit(commit.sha), in: dir) }
+            let lines = await source?.preview() ?? []
             let fields = (await body)?.text.components(separatedBy: "\u{1f}") ?? []
             guard !Task.isCancelled else { return }
+            if commit.sha != commitDetail?.commit.sha { collapsedCommitFolders = [] }
             commitDetail = CommitDetail(commit: commit,
                                         message: fields.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? commit.subject,
                                         committer: fields.count > 1 ? fields[1] : "",
                                         files: parsedFiles,
                                         expandedRows: rows, rows: FileTree.visibleRows(rows, collapsed: collapsedCommitFolders))
-            let keep = parsedFiles.first { $0.id == selectedCommitFileID }
-            selectedCommitFileID = keep?.id ?? parsedFiles.first?.id
-            if keep != nil { reloadCommitFileDiff() }
+            applyingCommitDetail = true
+            selectedCommitFileID = file?.id
+            applyingCommitDetail = false
+            commitDiffSource = source
+            commitFileDiff = lines
+            commitDetailSlow = false
         }
     }
 

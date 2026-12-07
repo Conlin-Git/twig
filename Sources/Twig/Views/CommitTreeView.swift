@@ -13,7 +13,8 @@ struct CommitTreeView: View {
             }
             .listStyle(.plain)
             .frame(minWidth: 170, idealWidth: 260, maxWidth: 440)
-            Group {
+            // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
+            ZStack {
                 if let selected, selected.file.kind != .tree {
                     CommitFileView(file: selected.file, directory: repo.directory).id(selected.file.object)
                 } else {

@@ -17,7 +17,7 @@ final class WorkingFileFilterTests: XCTestCase {
         }
         let repo = RepositoryModel(info: try await RepositoryInfo.resolve(directory.path))
         await repo.refresh()
-        let host = NSHostingView(rootView: FileListPane(repo: repo, staged: false, pathFilter: "common", flatPaths: true))
+        let host = NSHostingView(rootView: FileListPane(repo: repo, selection: repo.changeSelectionSignal, staged: false, pathFilter: "common", flatPaths: true))
         let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.contentView = host
@@ -36,10 +36,10 @@ final class WorkingFileFilterTests: XCTestCase {
         let flat = try await waitForRows(2)
         flat.selectRowIndexes([0, 1], byExtendingSelection: false)
         XCTAssertEqual(repo.selectedChangeIDs, ["U:common.txt", "U:folder/common.txt"])
-        host.rootView = FileListPane(repo: repo, staged: false, pathFilter: "common", flatPaths: false)
+        host.rootView = FileListPane(repo: repo, selection: repo.changeSelectionSignal, staged: false, pathFilter: "common", flatPaths: false)
         let tree = try await waitForRows(3)
         XCTAssertEqual(tree.selectedRowIndexes.count, 2)
-        host.rootView = FileListPane(repo: repo, staged: false, pathFilter: "note", flatPaths: true)
+        host.rootView = FileListPane(repo: repo, selection: repo.changeSelectionSignal, staged: false, pathFilter: "note", flatPaths: true)
         let single = try await waitForRows(1)
         XCTAssertTrue(single.selectedRowIndexes.isEmpty)
         single.selectRowIndexes([0], byExtendingSelection: false)

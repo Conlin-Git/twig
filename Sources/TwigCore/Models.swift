@@ -165,8 +165,26 @@ public struct Commit: Identifiable, Hashable, Sendable {
     public var shortSHA: String { String(sha.prefix(7)) }
 
     /// Conventional Commits 前缀（如 `fix(scope): `），Fork 把这段加粗显示。
+    /// 与 `^[A-Za-z]+(\([^)]*\))?!?: ` 匹配的长度（字符数）；提交行每次绘制都会用到，手写扫描避免每行构造正则。
     public var subjectPrefixLength: Int {
-        guard let match = subject.firstMatch(of: #/^[A-Za-z]+(\([^)]*\))?!?: /#) else { return 0 }
-        return subject.distance(from: subject.startIndex, to: match.range.upperBound)
+        var index = subject.startIndex, count = 0
+        func next() -> Character? {
+            guard index < subject.endIndex else { return nil }
+            defer { index = subject.index(after: index); count += 1 }
+            return subject[index]
+        }
+        func isLetter(_ c: Character) -> Bool { c.asciiValue.map { (65...90).contains($0) || (97...122).contains($0) } ?? false }
+        guard let first = next(), isLetter(first) else { return 0 }
+        var c = next()
+        while let letter = c, isLetter(letter) { c = next() }
+        if c == "(" {
+            c = next()
+            while let inner = c, inner != ")" { c = next() }
+            guard c == ")" else { return 0 }
+            c = next()
+        }
+        if c == "!" { c = next() }
+        guard c == ":", next() == " " else { return 0 }
+        return count
     }
 }

@@ -4,6 +4,8 @@ import TwigCore
 /// Local Changes：左侧 Unstaged / Staged 文件树，右侧 diff 与提交区。
 struct ChangesView: View {
     @ObservedObject var repo: RepositoryModel
+    /// 选中文件与 diff 变化（changeSelectionSignal）。
+    @ObservedObject var selection: ChangeSignal
 
     @State private var pathFilter = ""
     @AppStorage("Twig.changes.flatPaths") private var flatPaths = false
@@ -31,9 +33,9 @@ struct ChangesView: View {
                 .background(Palette.chrome)
                 Divider()
                 VSplitView {
-                    FileListPane(repo: repo, staged: false, pathFilter: pathFilter, flatPaths: flatPaths)
+                    FileListPane(repo: repo, selection: selection, staged: false, pathFilter: pathFilter, flatPaths: flatPaths)
                         .frame(minHeight: 120, idealHeight: 420)
-                    FileListPane(repo: repo, staged: true, pathFilter: pathFilter, flatPaths: flatPaths)
+                    FileListPane(repo: repo, selection: selection, staged: true, pathFilter: pathFilter, flatPaths: flatPaths)
                         .frame(minHeight: 100, idealHeight: 220)
                 }
             }
@@ -71,6 +73,7 @@ struct ChangesView: View {
 
 struct FileListPane: View {
     @ObservedObject var repo: RepositoryModel
+    @ObservedObject var selection: ChangeSignal
     let staged: Bool
 
     let pathFilter: String

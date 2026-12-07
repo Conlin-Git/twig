@@ -3,6 +3,8 @@ import TwigCore
 
 struct CommitChangedFiles: View {
     @ObservedObject var repo: RepositoryModel
+    /// 选中文件变化（commitDetailSignal）。
+    @ObservedObject var signal: ChangeSignal
     let detail: RepositoryModel.CommitDetail
 
     private enum Layout: String, CaseIterable {

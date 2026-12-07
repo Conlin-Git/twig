@@ -47,7 +47,7 @@ struct RepositoryContentView: View {
                 Divider()
             }
             switch repo.section {
-            case .changes: ChangesView(repo: repo)
+            case .changes: ChangesView(repo: repo, selection: repo.changeSelectionSignal)
             case .commits: CommitsView(repo: repo)
             case .stash(let sha): StashContentsView(repo: repo, sha: sha).id(sha)
             }

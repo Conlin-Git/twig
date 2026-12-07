@@ -10,12 +10,13 @@ struct CommitsView: View {
             VStack(spacing: 0) {
                 history
                 Divider()
-                CommitDetailView(repo: repo).frame(height: 30)
+                CommitDetailView(repo: repo, selection: repo.historySelectionSignal, detail: repo.commitDetailSignal).frame(height: 30)
             }
         } else {
             VSplitView {
                 history.frame(minHeight: 140, idealHeight: 330)
-                CommitDetailView(repo: repo).frame(minHeight: 140, idealHeight: 420)
+                CommitDetailView(repo: repo, selection: repo.historySelectionSignal, detail: repo.commitDetailSignal)
+                    .frame(minHeight: 140, idealHeight: 420)
             }
         }
     }
@@ -59,7 +60,7 @@ struct CommitsView: View {
                 FilterBar(repo: repo)
                 Divider()
             }
-            CommitListView(repo: repo)
+            CommitListView(repo: repo, selection: repo.historySelectionSignal)
         }
     }
 }
@@ -99,6 +100,8 @@ private let laneWidth: CGFloat = 11
 
 struct CommitListView: View {
     @ObservedObject var repo: RepositoryModel
+    /// 选中行变化只重算这张列表，不经过仓库模型（见 ChangeSignal）。
+    @ObservedObject var selection: ChangeSignal
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -121,16 +124,17 @@ struct CommitListView: View {
                                       emphasized: focused,
                                       remotes: remotes, showTags: repo.showTagBadges,
                                       onToggleCollapse: { repo.toggleCollapse(commit) })
+                                .equatable()
                                 .id(commit.sha)
+                                // 单击立即选中；双击由同一次手势按系统点击计数识别。
+                                // 不再挂单独的双击手势：那样每次单击都要等双击判定超时才响应。
                                 .onTapGesture {
                                     repo.selectHistoryRow(commit.sha)
                                     focused = true
+                                    if NSApp.currentEvent?.clickCount == 2 {
+                                        Task { await repo.checkoutDetached(repo.target(commit)) }
+                                    }
                                 }
-                                .highPriorityGesture(TapGesture(count: 2).onEnded {
-                                    repo.selectHistoryRow(commit.sha)
-                                    focused = true
-                                    Task { await repo.checkoutDetached(repo.target(commit)) }
-                                })
                                 .contextMenu { CommitMenu(repo: repo, commit: commit) }
                         }
                         if repo.hasOlderCommits {
@@ -228,7 +232,7 @@ struct CommitMenu: View {
     }
 }
 
-private struct CommitRow: View {
+private struct CommitRow: View, Equatable {
     let commit: Commit
     let row: GraphRow?
     let graphWidth: CGFloat
@@ -245,6 +249,14 @@ private struct CommitRow: View {
     let onToggleCollapse: () -> Void
 
     private var isMerge: Bool { commit.parents.count > 1 }
+
+    /// 选中另一行时只有新旧两行需要重算；比较时忽略回调。
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.selected == rhs.selected && lhs.emphasized == rhs.emphasized && lhs.collapsed == rhs.collapsed
+            && lhs.onCurrentBranch == rhs.onCurrentBranch && lhs.isHead == rhs.isHead && lhs.showTags == rhs.showTags
+            && lhs.graphWidth == rhs.graphWidth && lhs.maxColumns == rhs.maxColumns
+            && lhs.row == rhs.row && lhs.commit == rhs.commit && lhs.remotes == rhs.remotes
+    }
 
     /// 与 Fork 一致：标题紧跟在本行最右侧的泳道之后，而不是统一留出整张图的宽度。
     private var textOffset: CGFloat {
@@ -407,6 +419,8 @@ private struct GraphCell: View {
 
 struct CommitDetailView: View {
     @ObservedObject var repo: RepositoryModel
+    @ObservedObject var selection: ChangeSignal
+    @ObservedObject var detail: ChangeSignal
     var separate = false
 
     var body: some View {
@@ -438,7 +452,9 @@ struct CommitDetailView: View {
             .background(Palette.detailTabBar)
             if !repo.detailsCollapsed {
                 Divider()
-                if let detail = repo.commitDetail, detail.commit.sha == repo.selectedCommitSHA {
+                // 新提交的详情读好之前先留着上一个提交的内容（一般只有几十毫秒），超过 250ms 才显示加载圈。
+                if repo.selectedCommitSHA != nil, let detail = repo.commitDetail,
+                   detail.commit.sha == repo.selectedCommitSHA || !repo.commitDetailSlow {
                     if repo.detailMode == .commit {
                         CommitInfoView(detail: detail)
                     } else {
@@ -458,7 +474,8 @@ struct CommitDetailView: View {
     }
 
     private func tabButton(_ title: String, _ value: RepositoryModel.DetailMode) -> some View {
-        Button { repo.detailMode = value; repo.detailsCollapsed = false } label: {
+        // detailsCollapsed 是 @Published：写入相同的值也会让整个仓库界面重算，只在确实收起时才改。
+        Button { repo.detailMode = value; if repo.detailsCollapsed { repo.detailsCollapsed = false } } label: {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(repo.detailMode == value ? .primary : .secondary)
@@ -485,15 +502,21 @@ struct CommitDetailView: View {
     }
 
     private func changes(_ detail: RepositoryModel.CommitDetail) -> some View {
+        // 分栏的直接子视图身份要保持不变：换提交、换文件时只重建 ZStack 里面的内容。
+        // 否则 HSplitView 每次都会重建整个 NSSplitViewController 的分栏项和焦点链，点选提交明显卡顿。
         HSplitView {
-            CommitChangedFiles(repo: repo, detail: detail)
-                .id(detail.commit.sha)
-                .frame(minWidth: 150, idealWidth: 320)
-            DiffView(lines: repo.commitFileDiff, source: repo.commitDiffSource,
-                     toolbarFile: detail.files.first { $0.id == repo.selectedCommitFileID },
-                     placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
-                .id(repo.selectedCommitFileID)
-                .frame(minWidth: 290, maxWidth: .infinity)
+            ZStack {
+                CommitChangedFiles(repo: repo, signal: repo.commitDetailSignal, detail: detail)
+                    .id(detail.commit.sha)
+            }
+            .frame(minWidth: 150, idealWidth: 320)
+            ZStack {
+                DiffView(lines: repo.commitFileDiff, source: repo.commitDiffSource,
+                         toolbarFile: detail.files.first { $0.id == repo.selectedCommitFileID },
+                         placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
+                    .id(repo.selectedCommitFileID)
+            }
+            .frame(minWidth: 290, maxWidth: .infinity)
         }
     }
 

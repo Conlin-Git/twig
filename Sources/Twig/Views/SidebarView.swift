@@ -20,7 +20,7 @@ struct SidebarContainer: View {
                 ForEach(workspace.repositories) { repo in
                     let selected = repo.id == workspace.selectedID
                     if selected || repo.hasBeenActive {
-                        SidebarView(repo: repo)
+                        SidebarView(repo: repo, sidebar: repo.sidebarSignal)
                             .opacity(selected ? 1 : 0)
                             .zIndex(selected ? 1 : 0)
                             .allowsHitTesting(selected)
@@ -83,6 +83,8 @@ struct RepositoryManagerSidebar: View {
 /// Fork 风格侧边栏：仓库名、Local Changes / All Commits、过滤框、Branches / Remotes 树。
 struct SidebarView: View {
     @ObservedObject var repo: RepositoryModel
+    /// 过滤词、展开状态和选中行只刷新侧栏（见 ChangeSignal）。
+    @ObservedObject var sidebar: ChangeSignal
     @State private var searching = false
     @State private var submodulesExpanded = true
     @State private var branchesExpanded = true
@@ -145,7 +147,7 @@ struct SidebarView: View {
             Divider()
 
             if searching {
-                HistorySearchSidebar(repo: repo)
+                HistorySearchSidebar(repo: repo, selection: repo.historySelectionSignal)
             } else {
                 branchFilter
                 refList
@@ -235,10 +237,10 @@ struct SidebarView: View {
             }
             if filter.isEmpty {
                 DisclosureGroup(isExpanded: $branchesExpanded) {
-                    ForEach(repo.localBranchTree) { BranchNodeView(node: $0, repo: repo) }
+                    ForEach(repo.localBranchTree) { BranchNodeView(node: $0, repo: repo, sidebar: sidebar) }
                 } label: { groupTitle("Branches") }
                 DisclosureGroup(isExpanded: $remotesExpanded) {
-                    ForEach(repo.remoteBranchTree) { BranchNodeView(node: $0, repo: repo) }
+                    ForEach(repo.remoteBranchTree) { BranchNodeView(node: $0, repo: repo, sidebar: sidebar) }
                 } label: { groupTitle("Remotes").contextMenu { Button("Add New Remote…") { repo.sheet = .remote(nil) } } }
                 DisclosureGroup(isExpanded: $tagsExpanded) {
                     ForEach(repo.tags) { TagRow(tag: $0).tag($0.id) }
@@ -530,6 +532,7 @@ private struct StashRow: View {
 private struct BranchNodeView: View {
     let node: BranchNode
     @ObservedObject var repo: RepositoryModel
+    @ObservedObject var sidebar: ChangeSignal
 
     var body: some View {
         if let children = node.children {
@@ -540,7 +543,7 @@ private struct BranchNodeView: View {
                     if expanded { repo.expandedNodes.insert(node.id) } else { repo.expandedNodes.remove(node.id) }
                 }
             )) {
-                ForEach(children) { BranchNodeView(node: $0, repo: repo) }
+                ForEach(children) { BranchNodeView(node: $0, repo: repo, sidebar: sidebar) }
             } label: {
                 HStack(spacing: 6) {
                     if node.isRemoteRoot {

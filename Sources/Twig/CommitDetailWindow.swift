@@ -16,7 +16,8 @@ final class CommitDetailWindow: NSWindowController, NSWindowDelegate {
                               styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         let controller = CommitDetailWindow(window: window)
         controller.model = model
-        window.contentView = NSHostingView(rootView: CommitDetailView(repo: model, separate: true))
+        window.contentView = NSHostingView(rootView: CommitDetailView(repo: model, selection: model.historySelectionSignal,
+                                                                      detail: model.commitDetailSignal, separate: true))
         window.title = source.info.title + " — Commit Details"
         window.minSize = NSSize(width: 620, height: 310)
         window.isReleasedWhenClosed = false

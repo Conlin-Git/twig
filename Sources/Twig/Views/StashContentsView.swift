@@ -55,10 +55,13 @@ struct StashContentsView: View {
                     .listStyle(.sidebar)
                     .frame(minWidth: 160, idealWidth: 225)
                     let current = preview.flatMap { $0.file == selection ? $0 : nil }
-                    DiffView(lines: current?.lines ?? [], source: current?.file.source(in: repo.directory),
-                             toolbarFile: selection?.file, placeholder: selection == nil ? "Select a file" : "Loading…")
-                        .id(selection)
-                        .frame(minWidth: 320)
+                    // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
+                    ZStack {
+                        DiffView(lines: current?.lines ?? [], source: current?.file.source(in: repo.directory),
+                                 toolbarFile: selection?.file, placeholder: selection == nil ? "Select a file" : "Loading…")
+                            .id(selection)
+                    }
+                    .frame(minWidth: 320)
                 }
             }
         }
