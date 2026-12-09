@@ -27,11 +27,14 @@ final class PerformanceRegressionTests: XCTestCase {
         _ = try await git(["init", "-q", "-b", "main"])
         let info = try await RepositoryInfo.resolve(dir.path)
         let model = RepositoryModel(info: info)
+        await model.refresh()
         func compare() async throws {
             let legacy = try await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             let expected = StatusParser.parse(legacy.data)
             await model.refresh([.status, .head])
             XCTAssertEqual(model.status, expected)
+            XCTAssertEqual(model.stagedRows, FileTree.rows(for: expected.staged))
+            XCTAssertEqual(model.unstagedRows, FileTree.rows(for: expected.unstaged))
             let symbolic = try await git(["symbolic-ref", "--short", "-q", "HEAD"], allowed: [0, 1]).text.trimmingCharacters(in: .newlines)
             XCTAssertEqual(model.headBranch, symbolic.isEmpty ? nil : symbolic)
             let revision = try await git(["rev-parse", "--verify", "-q", "HEAD"], allowed: [0, 1]).text.trimmingCharacters(in: .newlines)
@@ -63,6 +66,19 @@ final class PerformanceRegressionTests: XCTestCase {
         try await compare()
         XCTAssertEqual(model.status.staged.first { $0.path == new }?.oldPath, old)
         XCTAssertEqual(model.status.unstaged.first { $0.path == "conflict" }?.kind, .conflicted)
+
+        for name in ["file100", "file1", "file10", "file2"] { try write(name, "") }
+        try await compare()
+        XCTAssertEqual(model.status.unstaged.map(\.path).filter { $0.hasPrefix("file") },
+                       ["file1", "file2", "file10", "file100"])
+        _ = try await git(["add", "--", "file2"])
+        try write("file2", "changed again")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("file10"))
+        try await compare()
+        XCTAssertEqual(model.status.selected(["S:file2"], staged: true).map(\.kind), [.added])
+        XCTAssertEqual(model.status.selected(["U:file2"], staged: false).map(\.kind), [.modified])
+        XCTAssertEqual(model.status.firstSelected(["S:file2", "U:file2"])?.id, "U:file2")
+        XCTAssertFalse(model.status.contains(id: "U:file10"))
 
         let results = await RepositoryInfo.resolvePaths([dir.path, dir.appendingPathComponent("missing").path, dir.path])
         XCTAssertEqual(results.count, 3)

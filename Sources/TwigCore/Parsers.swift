@@ -42,8 +42,10 @@ public enum StatusParser {
             records = data[start...]
         }
 
-        public func parseFiles() -> WorkingStatus {
-            records.withUnsafeBytes { raw in
+        public func parseFiles() -> WorkingStatus { fileSnapshot().status }
+
+        public func fileSnapshot(reusing previous: FileSnapshot? = nil) -> FileSnapshot {
+            let files = records.withUnsafeBytes { raw in
                 let bytes = raw.bindMemory(to: UInt8.self)
                 var start = 0
                 func next() -> Slice<UnsafeBufferPointer<UInt8>>? {
@@ -77,12 +79,33 @@ public enum StatusParser {
                     files.add(record[record.startIndex + 2], record[record.startIndex + 3],
                               path: String(decoding: path, as: UTF8.self), oldPath: original)
                 }
-                return files.status()
+                return files
+            }
+            return FileSnapshot(files: files, previous: previous)
+        }
+    }
+
+    public struct FileSnapshot: Sendable {
+        fileprivate let files: Files
+        public let status: WorkingStatus
+
+        fileprivate init(files: Files, previous: FileSnapshot?) {
+            self.files = files
+            guard let previous else {
+                status = files.status()
+                return
+            }
+            let staged = Files.updatedOrder(files.staged, previous.files.staged, sorted: previous.status.staged)
+            let unstaged = Files.updatedOrder(files.unstaged, previous.files.unstaged, sorted: previous.status.unstaged)
+            if staged == nil, unstaged == nil {
+                status = previous.status
+            } else {
+                status = WorkingStatus(staged: staged ?? previous.status.staged, unstaged: unstaged ?? previous.status.unstaged)
             }
         }
     }
 
-    private struct Files {
+    fileprivate struct Files: Sendable {
         var staged = [FileChange]()
         var unstaged = [FileChange]()
 
@@ -103,23 +126,58 @@ public enum StatusParser {
             }
         }
 
-        mutating func status() -> WorkingStatus {
-            let order: (FileChange, FileChange) -> Bool = { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-            staged.sort(by: order)
-            unstaged.sort(by: order)
-            return WorkingStatus(staged: staged, unstaged: unstaged)
+        private static func byPath(_ lhs: FileChange, _ rhs: FileChange) -> Bool {
+            lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+        }
+
+        func status() -> WorkingStatus {
+            WorkingStatus(staged: staged.sorted(by: Self.byPath), unstaged: unstaged.sorted(by: Self.byPath))
+        }
+
+        /// Git's record order is independent of display order, but normally stays
+        /// stable across refreshes. For a small changed range, keep the natural sort
+        /// order of the unaffected files and insert just the changed entries.
+        static func updatedOrder(_ current: [FileChange], _ previous: [FileChange], sorted: [FileChange]) -> [FileChange]? {
+            let commonCount = min(current.count, previous.count)
+            var start = 0
+            while start < commonCount, current[start] == previous[start] { start += 1 }
+            if start == current.count, start == previous.count { return nil }
+
+            var end = current.count, previousEnd = previous.count
+            while end > start, previousEnd > start, current[end - 1] == previous[previousEnd - 1] {
+                end -= 1
+                previousEnd -= 1
+            }
+            guard end - start + previousEnd - start <= 32 else { return current.sorted(by: byPath) }
+
+            let removed = Set(previous[start..<previousEnd])
+            var updated = removed.isEmpty ? sorted : sorted.filter { !removed.contains($0) }
+            guard updated.count == sorted.count - (previousEnd - start) else { return current.sorted(by: byPath) }
+            for file in current[start..<end] {
+                var low = 0, high = updated.count
+                while low < high {
+                    let middle = low + (high - low) / 2
+                    switch file.path.localizedStandardCompare(updated[middle].path) {
+                    case .orderedAscending: high = middle
+                    case .orderedDescending: low = middle + 1
+                    case .orderedSame: return current.sorted(by: byPath)
+                    }
+                }
+                updated.insert(file, at: low)
+            }
+            return updated
         }
     }
 }
 
 /// `git for-each-ref --format=RefParser.format refs/heads refs/remotes`
 public enum RefParser {
-    public static let format = "%(refname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(HEAD)%1f%(objectname)"
+    public static let format = "%(refname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(HEAD)%1f%(objectname)%1f%(symref)"
 
     public static func parse(_ text: String) -> [BranchRef] {
         text.split(separator: "\n").compactMap { line -> BranchRef? in
             let fields = line.components(separatedBy: "\u{1f}")
-            guard fields.count >= 5 else { return nil }
+            guard fields.count >= 6 else { return nil }
             let fullName = fields[0]
             if fullName.hasPrefix("refs/heads/") {
                 let (ahead, behind, gone) = track(fields[2])
@@ -130,7 +188,7 @@ public enum RefParser {
             }
             if fullName.hasPrefix("refs/remotes/") {
                 let name = String(fullName.dropFirst("refs/remotes/".count))
-                guard !name.hasSuffix("/HEAD"), let slash = name.firstIndex(of: "/") else { return nil }
+                guard fields[5].isEmpty, let slash = name.firstIndex(of: "/") else { return nil }
                 return BranchRef(fullName: fullName, name: name, isRemote: true, remote: String(name[..<slash]),
                                  upstream: nil, ahead: 0, behind: 0, upstreamGone: false, isHead: false, sha: fields[4])
             }
@@ -152,11 +210,11 @@ public enum RefParser {
     }
 }
 
-/// `git log -z --format=LogParser.format`
+/// `git log -z --decorate=full --format=LogParser.format`
 public enum LogParser {
     public static let format = "%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b"
 
-    public static func parse(_ data: Data, remotes: Set<String>, hiding hidden: Set<String> = []) -> [Commit] {
+    public static func parse(_ data: Data, remoteRefs: Set<String> = [], hiding hidden: Set<String> = []) -> [Commit] {
         data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var commits: [Commit] = []
@@ -172,16 +230,7 @@ public enum LogParser {
                 func field(_ index: Int) -> String { String(decoding: fields[index], as: UTF8.self) }
                 let sha = String(field(0).unicodeScalars.drop(while: CharacterSet.newlines.contains))
                 guard !sha.isEmpty else { continue }
-                var labels = fields[5].isEmpty ? [] : refLabels(field(5), remotes: remotes)
-                if !hidden.isEmpty {
-                    labels.removeAll { label in
-                        switch label.kind {
-                        case .head, .local: hidden.contains("refs/heads/" + label.name)
-                        case .remote: hidden.contains("refs/remotes/" + label.name)
-                        case .tag: hidden.contains("refs/tags/" + label.name)
-                        }
-                    }
-                }
+                let labels = fields[5].isEmpty ? [] : refLabels(field(5), remoteRefs: remoteRefs, hiding: hidden)
                 let hasBody = fields.count > 7 && hasMessageText(fields[7])
                 var subject = field(6)
                 if fields.count == 7 {
@@ -209,22 +258,27 @@ public enum LogParser {
         return false
     }
 
-    public static func refLabels(_ decoration: String, remotes: Set<String>) -> [RefLabel] {
-        var labels: [RefLabel] = []
-        for part in decoration.components(separatedBy: ", ") where !part.isEmpty {
-            if part.hasPrefix("HEAD -> ") {
-                labels.append(RefLabel(name: String(part.dropFirst("HEAD -> ".count)), kind: .head))
-            } else if part == "HEAD" {
-                labels.append(RefLabel(name: "HEAD", kind: .head))
-            } else if part.hasPrefix("tag: ") {
-                labels.append(RefLabel(name: String(part.dropFirst("tag: ".count)), kind: .tag))
-            } else if let slash = part.firstIndex(of: "/"), remotes.contains(String(part[..<slash])) {
-                if !part.hasSuffix("/HEAD") { labels.append(RefLabel(name: part, kind: .remote)) }
-            } else {
-                labels.append(RefLabel(name: part, kind: .local))
+    private static func refLabels(_ decoration: String, remoteRefs: Set<String>, hiding hidden: Set<String>) -> [RefLabel] {
+        decoration.components(separatedBy: ", ").compactMap { part in
+            if part == "HEAD" { return RefLabel(name: "HEAD", kind: .head) }
+            let isHead = part.hasPrefix("HEAD -> ")
+            let fullName = isHead ? String(part.dropFirst("HEAD -> ".count)) : part
+            // Git's decoration includes symbolic remote aliases. Only direct remote
+            // refs from for-each-ref are shown, even when a branch ends in /HEAD.
+            guard !hidden.contains(fullName) else { return nil }
+            if fullName.hasPrefix("refs/heads/") {
+                return RefLabel(name: String(fullName.dropFirst("refs/heads/".count)), kind: isHead ? .head : .local)
             }
+            if remoteRefs.contains(fullName) {
+                return RefLabel(name: String(fullName.dropFirst("refs/remotes/".count)), kind: .remote)
+            }
+            if fullName.hasPrefix("tag: refs/tags/") {
+                let ref = String(fullName.dropFirst("tag: ".count))
+                guard !hidden.contains(ref) else { return nil }
+                return RefLabel(name: String(ref.dropFirst("refs/tags/".count)), kind: .tag)
+            }
+            return nil
         }
-        return labels
     }
 }
 

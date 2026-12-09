@@ -38,6 +38,54 @@ public enum HistorySearch {
         }
     }
 
+    /// Diff searches cannot use Git's --skip because it counts commits before
+    /// pickaxe filtering. Keep the matched prefix and extend it with lookahead.
+    public actor Pager {
+        private struct Query: Equatable {
+            let term: String
+            let field: Field
+            let revision: Int
+        }
+
+        private let directory: URL
+        private var query: Query?
+        private var hits: [Hit] = []
+        private var exhausted = false
+
+        public init(directory: URL) { self.directory = directory }
+
+        public func find(_ term: String, by field: Field, limit: Int, offset: Int, revision: Int) async throws -> [Hit] {
+            try Task.checkCancellation()
+            guard !term.isEmpty, !term.utf8.contains(0), limit > 0 else { return [] }
+            let request = Query(term: term, field: field, revision: revision)
+            if query != request {
+                query = request
+                hits = []
+                exhausted = false
+            }
+            guard field == .diff else {
+                return try await HistorySearch.find(term, by: field, limit: limit, offset: offset, in: directory)
+            }
+
+            let start = max(0, offset)
+            let end = start + min(limit, Int.max - start)
+            if end > hits.count, !exhausted {
+                // The first page stays cheap. Subsequent misses read ahead, capped
+                // to avoid an unbounded amount of work on a deep page.
+                let lookahead = min(start, min(450, Int.max - end))
+                let count = end + lookahead
+                let updated = try await HistorySearch.find(term, by: field, limit: count, in: directory)
+                try Task.checkCancellation()
+                guard query == request else { throw CancellationError() }
+                if updated.count >= hits.count {
+                    hits = updated
+                    exhausted = updated.count < count
+                }
+            }
+            return Array(hits.dropFirst(start).prefix(limit))
+        }
+    }
+
     private static func escape(_ text: String, characters: String) -> String {
         var result = ""
         for scalar in text.unicodeScalars {

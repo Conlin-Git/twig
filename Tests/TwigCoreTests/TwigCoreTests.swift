@@ -16,11 +16,11 @@ final class TwigCoreTests: XCTestCase {
 
     func testRefParser() {
         let text = [
-            "refs/heads/master\u{1f}origin/master\u{1f}behind 3\u{1f} \u{1f}aaa",
-            "refs/heads/feature/x\u{1f}origin/feature/x\u{1f}ahead 1, behind 2\u{1f}*\u{1f}bbb",
-            "refs/heads/old\u{1f}origin/old\u{1f}gone\u{1f} \u{1f}ccc",
-            "refs/remotes/origin/HEAD\u{1f}\u{1f}\u{1f} \u{1f}ddd",
-            "refs/remotes/origin/feature/x\u{1f}\u{1f}\u{1f} \u{1f}eee",
+            "refs/heads/master\u{1f}origin/master\u{1f}behind 3\u{1f} \u{1f}aaa\u{1f}",
+            "refs/heads/feature/x\u{1f}origin/feature/x\u{1f}ahead 1, behind 2\u{1f}*\u{1f}bbb\u{1f}",
+            "refs/heads/old\u{1f}origin/old\u{1f}gone\u{1f} \u{1f}ccc\u{1f}",
+            "refs/remotes/origin/HEAD\u{1f}\u{1f}\u{1f} \u{1f}ddd\u{1f}refs/remotes/origin/feature/x",
+            "refs/remotes/origin/feature/x\u{1f}\u{1f}\u{1f} \u{1f}eee\u{1f}",
         ].joined(separator: "\n")
         let refs = RefParser.parse(text)
         XCTAssertEqual(refs.map(\.name), ["master", "feature/x", "old", "origin/feature/x"])
@@ -34,9 +34,9 @@ final class TwigCoreTests: XCTestCase {
     }
 
     func testLogParserAndRefLabels() {
-        let record = ["a1", "p1 p2", "Conlin", "c@x", "1700000000", "HEAD -> main, origin/main, origin/HEAD, tag: v1, dev", "【Feature】标题"]
+        let record = ["a1", "p1 p2", "Conlin", "c@x", "1700000000", "HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD, tag: refs/tags/v1, refs/heads/dev", "【Feature】标题"]
             .joined(separator: "\u{1f}")
-        let commits = LogParser.parse(Data((record + "\0").utf8), remotes: ["origin"])
+        let commits = LogParser.parse(Data((record + "\0").utf8), remoteRefs: ["refs/remotes/origin/main"])
         XCTAssertEqual(commits.count, 1)
         XCTAssertEqual(commits[0].parents, ["p1", "p2"])
         XCTAssertEqual(commits[0].subject, "【Feature】标题")
@@ -49,7 +49,7 @@ final class TwigCoreTests: XCTestCase {
     func testCommitBodyAndSubjectPrefix() {
         let withBody = ["a1", "", "A", "a@x", "1700000000", "", "fix(EP-1): crash", "Details\n"].joined(separator: "\u{1f}")
         let without = ["b1", "", "A", "a@x", "1700000000", "", "【Feature】x: y", "\n"].joined(separator: "\u{1f}")
-        let commits = LogParser.parse(Data((withBody + "\0" + without + "\0").utf8), remotes: [])
+        let commits = LogParser.parse(Data((withBody + "\0" + without + "\0").utf8))
         XCTAssertEqual(commits.map(\.hasBody), [true, false])
         XCTAssertEqual(commits[0].subject, "fix(EP-1): crash")
         XCTAssertEqual(commits[0].subjectPrefixLength, "fix(EP-1): ".count)
@@ -194,9 +194,9 @@ final class TwigCoreTests: XCTestCase {
 
     func testBranchTree() {
         let refs = RefParser.parse([
-            "refs/heads/master\u{1f}\u{1f}\u{1f} \u{1f}a",
-            "refs/heads/feature/2026/x\u{1f}\u{1f}\u{1f}*\u{1f}b",
-            "refs/remotes/origin/test\u{1f}\u{1f}\u{1f} \u{1f}c",
+            "refs/heads/master\u{1f}\u{1f}\u{1f} \u{1f}a\u{1f}",
+            "refs/heads/feature/2026/x\u{1f}\u{1f}\u{1f}*\u{1f}b\u{1f}",
+            "refs/remotes/origin/test\u{1f}\u{1f}\u{1f} \u{1f}c\u{1f}",
         ].joined(separator: "\n"))
         let local = BranchTree.local(refs)
         XCTAssertEqual(local.map(\.name), ["feature", "master"])
@@ -260,7 +260,7 @@ final class TwigCoreTests: XCTestCase {
         try await Git.run(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-F", "-"], in: directory, input: "第一次提交\n\n描述")
         status = StatusParser.parse(try await Git.run(["status", "--porcelain=v1", "-z"], in: directory).data)
         XCTAssertEqual(status, WorkingStatus())
-        let log = LogParser.parse(try await Git.run(["log", "-z", "--format=" + LogParser.format], in: directory).data, remotes: [])
+        let log = LogParser.parse(try await Git.run(["log", "-z", "--decorate=full", "--format=" + LogParser.format], in: directory).data)
         XCTAssertEqual(log.first?.subject, "第一次提交")
         do {
             try await Git.run(["checkout", "no-such-branch"], in: directory)

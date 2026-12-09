@@ -219,6 +219,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
     private var loadedHistoryRefs: HistoryReferences?
     private var submoduleStamp: String?
+    @Published private(set) var historySearchRevision = 0
+    lazy var historySearch = HistorySearch.Pager(directory: directory)
     private var historyGeneration = 0
     private var pendingCommit: String?
     enum DetailMode { case commit, changes, tree }
@@ -306,6 +308,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private var detailTask: Task<Void, Never>?
     private var fileDiffTask: Task<Void, Never>?
     private var lastStatusData: Data?
+    private var lastFileSnapshot: StatusParser.FileSnapshot?
     private var fileRowsPrepared = false
     private var expandedUnstaged: [FileTreeRow] = []
     private var expandedStaged: [FileTreeRow] = []
@@ -436,10 +439,10 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let snapshot = (await statusOutput).map { StatusParser.Snapshot($0.data) }
         let statusData = snapshot?.records, refsData = (await refsOutput)?.data
         let previousBranchData = lastBranchData
-        let previousData = lastStatusData, previousStatus = status
+        let previousData = lastStatusData, previousFiles = lastFileSnapshot, previousStatus = status
         let prepareRows = loaded || isActive || batch != .tabSummary
         let needsInitialRows = prepareRows && !fileRowsPrepared
-        typealias Changes = (status: WorkingStatus?, unstaged: [FileTreeRow]?, staged: [FileTreeRow]?)
+        typealias Changes = (files: StatusParser.FileSnapshot?, statusChanged: Bool, unstaged: [FileTreeRow]?, staged: [FileTreeRow]?)
         let (changes, newBranches) = await Task.detached(priority: .userInitiated) { () -> (Changes?, [BranchRef]?) in
             let refs = refsData.flatMap { data in
                 data == previousBranchData ? nil : RefParser.parse(String(decoding: data, as: UTF8.self))
@@ -447,10 +450,13 @@ final class RepositoryModel: ObservableObject, Identifiable {
             guard let snapshot else { return (nil, refs) }
             let changed = snapshot.records != previousData
             guard changed || needsInitialRows else { return (nil, refs) }
-            let parsed = changed ? snapshot.parseFiles() : previousStatus
-            let unstaged = prepareRows && (needsInitialRows || parsed.unstaged != previousStatus.unstaged) ? FileTree.rows(for: parsed.unstaged) : nil
-            let staged = prepareRows && (needsInitialRows || parsed.staged != previousStatus.staged) ? FileTree.rows(for: parsed.staged) : nil
-            return ((changed ? parsed : nil, unstaged, staged), refs)
+            let files = changed ? snapshot.fileSnapshot(reusing: previousFiles) : nil
+            let parsed = files?.status ?? previousStatus
+            let unstagedChanged = parsed.unstaged != previousStatus.unstaged
+            let stagedChanged = parsed.staged != previousStatus.staged
+            let unstaged = prepareRows && (needsInitialRows || unstagedChanged) ? FileTree.rows(for: parsed.unstaged) : nil
+            let staged = prepareRows && (needsInitialRows || stagedChanged) ? FileTree.rows(for: parsed.staged) : nil
+            return ((files, unstagedChanged || stagedChanged, unstaged, staged), refs)
         }.value
         let newRemotes = (await remotesOutput)?.text.split(separator: "\n").map(String.init)
         var head = (await headOutput)?.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -470,8 +476,11 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
         let previousSelection = selectedChange
         if let statusData { lastStatusData = statusData }
-        if let (newStatus, unstaged, staged) = changes {
-            if let newStatus { status = newStatus }
+        if let (files, statusChanged, unstaged, staged) = changes {
+            if let files {
+                lastFileSnapshot = files
+                if statusChanged { status = files.status }
+            }
             fileRowsPrepared = prepareRows
             if let unstaged { expandedUnstaged = unstaged; updateRows(staged: false) }
             if let staged { expandedStaged = staged; updateRows(staged: true) }
@@ -489,6 +498,11 @@ final class RepositoryModel: ObservableObject, Identifiable {
              stashResult.map { StashParser.parse($0.text) },
              worktreeResult.map { WorktreeParser.parse($0.data) })
         }.value
+        // Full rescans also cover refs outside the standard namespaces, which
+        // Git includes in a history search with --all.
+        let searchReferencesChanged = batch == .all || newBranches != nil || newTags != nil
+            || newStashes.map { $0 != stashes } == true || trees.map { $0 != worktrees } == true
+            || sha.map { ($0.isEmpty ? nil : $0) != headSHA } == true
         if let newTags, tags != newTags { tags = newTags; historyDirty = true }
         if let newStashes, stashes != newStashes { stashes = newStashes }
         if let trees, worktrees != trees { worktrees = trees }
@@ -515,6 +529,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
             let revision = sha.isEmpty ? nil : sha
             if headSHA != revision { headSHA = revision; historyDirty = true }
         }
+        if searchReferencesChanged { historySearchRevision += 1 }
         if batch.contains(.operation) { await updateMergeState(OperationState.detect(gitDirectory: info.gitDirectory)) }
         if let newBranches, !filteredRefs.isEmpty {
             let existing = Set(newBranches.map(\.fullName))
@@ -534,7 +549,10 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
         let stashChanged = includeStashHistory && batch.contains(.stashes) && historyReferences != loadedHistoryRefs
         guard loaded, stashChanged || !batch.intersection([.head, .branches, .tags, .remotes]).isEmpty else { return }
-        if historyDirty || loadedHistoryRefs != historyReferences || stashChanged || (historyReferences.includeReflog && batch == .all) {
+        // A filter reload may have parsed its commits but still be preparing
+        // the graph. Refresh must finish publishing the matching history.
+        if historyDirty || loadingHistory || loadedHistoryRefs != historyReferences || stashChanged
+            || (historyReferences.includeReflog && batch == .all) {
             historyDirty = false
             await loadCommits()
         }
@@ -553,7 +571,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let generation = historyGeneration, refs = historyReferences
         loadingHistory = true
         defer { if generation == historyGeneration { loadingHistory = false } }
-        var arguments = ["log", "--date-order", "-n", String(limit + 1), "-z", "--format=" + LogParser.format]
+        var arguments = ["log", "--date-order", "-n", String(limit + 1), "-z", "--decorate=full", "--format=" + LogParser.format]
         if refs.firstParent { arguments.append("--first-parent") }
         if refs.includeReflog { arguments.append("--reflog") }
         var input: String?
@@ -577,7 +595,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         } else {
             arguments += filteredRefs
         }
-        let remoteSet = Set(remotes)
+        let remoteRefs = Set(branches.lazy.filter(\.isRemote).map(\.fullName))
         let data: Data
         do {
             if input == "" { data = Data() }
@@ -595,7 +613,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
             selectedCommitSHA = nil
             return
         }
-        let parsed = await Task.detached(priority: .userInitiated) { LogParser.parse(data, remotes: remoteSet, hiding: refs.hidden) }.value
+        let parsed = await Task.detached(priority: .userInitiated) { LogParser.parse(data, remoteRefs: remoteRefs, hiding: refs.hidden) }.value
         guard generation == historyGeneration, refs == historyReferences else { return }
         loadedHistoryRefs = refs
         hasOlderCommits = parsed.count > limit

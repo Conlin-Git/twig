@@ -68,7 +68,7 @@ final class PerformanceScenarios: XCTestCase {
         let record = ["abc", "def", "Alice", "test@example.invalid", "1700000000", "", "Subject", "Body"].joined(separator: "\u{1f}") + "\0"
         let history = Data(String(repeating: record, count: 12000).utf8)
         await sample("parse_12000_commits") {
-            XCTAssertEqual(LogParser.parse(history, remotes: []).count, 12000)
+            XCTAssertEqual(LogParser.parse(history).count, 12000)
         }
         let patch = "@@ -1,4000 +1,4000 @@\n" + String(repeating: "-let original = compute(oldValue)\n+let original = compute(newValue)\n", count: 4000)
         await sample("parse_diff_8000_lines") {

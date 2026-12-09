@@ -33,6 +33,48 @@ final class RepositoryRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testReferenceLabelsAndVisibilityUseFullNames() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("twig-refs-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let prefs = "twig-refs-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: prefs))
+        defer {
+            defaults.removePersistentDomain(forName: prefs)
+            try? FileManager.default.removeItem(at: root)
+        }
+        func git(_ args: [String]) async throws {
+            try await Git.run(["-c", "user.name=Test", "-c", "user.email=t@test.invalid",
+                               "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"] + args, in: root)
+        }
+        try await git(["init", "-q", "-b", "main"])
+        try await git(["commit", "-qm", "base", "--allow-empty"])
+        try await git(["remote", "add", "origin", "."])
+        try await git(["branch", "origin/local-only"])
+        try await git(["update-ref", "refs/remotes/origin/local-only", "HEAD"])
+        try await git(["update-ref", "refs/remotes/origin/topic/HEAD", "HEAD"])
+        try await git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/topic/HEAD"])
+
+        let model = RepositoryModel(info: try await RepositoryInfo.resolve(root.path), referenceDefaults: defaults)
+        await model.refresh()
+        let local = RefLabel(name: "origin/local-only", kind: .local)
+        let remote = RefLabel(name: "origin/local-only", kind: .remote)
+        let nestedHead = RefLabel(name: "origin/topic/HEAD", kind: .remote)
+        let head = RefLabel(name: "main", kind: .head)
+        XCTAssertEqual(Set(try XCTUnwrap(model.commits.first).refs), [head, local, remote, nestedHead])
+        XCTAssertEqual(Set(model.branches.map(\.fullName)),
+                       ["refs/heads/main", "refs/heads/origin/local-only",
+                        "refs/remotes/origin/local-only", "refs/remotes/origin/topic/HEAD"])
+        XCTAssertEqual(model.remoteBranchTree.first?.children?.first { $0.name == "topic" }?.children?.first?.ref?.name,
+                       nestedHead.name)
+        model.toggleHistoryVisibility("refs/remotes/origin/topic/HEAD")
+        model.toggleHistoryVisibility("refs/remotes/origin/local-only")
+        try await eventually { Set(model.commits.first?.refs ?? []) == [head, local] }
+        model.toggleHistoryVisibility("refs/remotes/origin/local-only")
+        model.toggleHistoryVisibility("refs/heads/origin/local-only")
+        try await eventually { Set(model.commits.first?.refs ?? []) == [head, remote] }
+    }
+
+    @MainActor
     func testBackgroundTabSummaryAndLiveSharedRefs() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("twig-watch-" + UUID().uuidString)
         let root = base.appendingPathComponent("repo"), linked = base.appendingPathComponent("linked")

@@ -47,15 +47,21 @@ struct HistorySearchSidebar: View {
             }
         }
         .padding(8)
+        .onChange(of: repo.historySearchRevision) { _, _ in
+            guard !submitted.isEmpty else { return }
+            offset = 0
+            generation += 1
+        }
         .task(id: generation) {
             error = nil; results = []; hasNext = false; loading = !submitted.isEmpty
             guard !submitted.isEmpty else { return }
+            let revision = repo.historySearchRevision
             do {
-                let found = try await HistorySearch.find(submitted, by: field, limit: page + 1, offset: offset, in: repo.directory)
-                guard !Task.isCancelled else { return }
+                let found = try await repo.historySearch.find(submitted, by: field, limit: page + 1, offset: offset, revision: revision)
+                guard !Task.isCancelled, revision == repo.historySearchRevision else { return }
                 results = Array(found.prefix(page)); hasNext = found.count > page
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, revision == repo.historySearchRevision else { return }
                 self.error = error.localizedDescription
             }
             loading = false

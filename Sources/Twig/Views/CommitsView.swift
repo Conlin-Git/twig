@@ -327,11 +327,11 @@ private struct CommitRow: View, Equatable {
 
     /// 本地分支与同名远程分支指向同一提交时合并为一个标签（左侧带云朵小框），与 Fork 一致。
     private var badges: [(label: RefLabel, hasRemote: Bool)] {
-        let names = Set(commit.refs.map(\.name))
+        let remoteNames = Set(commit.refs.lazy.filter { $0.kind == .remote }.map(\.name))
         var merged: Set<String> = []
         var result: [(label: RefLabel, hasRemote: Bool)] = []
         for label in commit.refs where label.kind == .head || label.kind == .local {
-            let remote = remotes.sorted().first { names.contains($0 + "/" + label.name) }
+            let remote = remotes.sorted().first { remoteNames.contains($0 + "/" + label.name) }
             if let remote { merged.insert(remote + "/" + label.name) }
             result.append((label, remote != nil))
         }
