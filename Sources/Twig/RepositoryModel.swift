@@ -1186,16 +1186,21 @@ final class RepositoryModel: ObservableObject, Identifiable {
         }
     }
 
-    func checkout(_ ref: BranchRef) async {
+    func checkout(_ ref: BranchRef, openExistingWorktree: Bool = false) async {
+        guard !isBusy else { return }
         if ref.isRemote {
             if let tracking = localBranches.first(where: { $0.upstream == ref.name }) {
-                await checkout(tracking)
+                await checkout(tracking, openExistingWorktree: openExistingWorktree)
             } else {
                 sheet = .checkoutRemote(ref)
             }
             return
         }
         guard !ref.isHead else { return }
+        if openExistingWorktree, let worktree = worktree(checkingOut: ref.name), !worktree.isPrunable {
+            openWorktree(worktree)
+            return
+        }
         await perform("Checking out \(ref.name)…") {
             try await Git.run(["switch", ref.name], in: directory)
         }
@@ -1203,7 +1208,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
 
     func checkoutRemote(_ ref: BranchRef, as localName: String) async {
         await perform("Checking out \(localName)…") {
-            try await Git.run(["switch", "-c", localName, "--track", ref.name], in: directory)
+            try await Git.run(["switch", "-c", localName, "--track", ref.fullName], in: directory)
         }
     }
 }

@@ -103,7 +103,7 @@ struct TabBarView: View {
 
     var body: some View {
         // Fork（macOS 原生窗口标签）：标签高 24、等分宽度、间隔 1，选中的是带细边框的胶囊，未选中的没有底色；
-        // 右侧是 30 点的圆形 + 按钮。标题放不下时保持标题宽度，可横向滚动。
+        // 标签可横向滚动；右侧加号始终保留自己的空间。
         HStack(spacing: 5) {
             GeometryReader { geometry in
                 let count = CGFloat(max(workspace.repositories.count, 1))
@@ -124,6 +124,7 @@ struct TabBarView: View {
                         .background(WheelHorizontalScroll())
                     }
                     .scrollIndicators(.never)
+                    .clipped()
                     .onChange(of: workspace.selectedID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
@@ -133,19 +134,19 @@ struct TabBarView: View {
             Button(action: onAdd) {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .regular))
-                    .frame(width: 30, height: 30)
+                    .frame(width: 24, height: 24)
                     .background(Circle().fill(Color.primary.opacity(0.05)))
-                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .padding(.vertical, -3)
+            .fixedSize()
+            .layoutPriority(1)
+            .accessibilityLabel("Open repository in a new tab")
             .help("Open repository in a new tab (⌘T)")
         }
-        .padding(.leading, 9)
-        .padding(.trailing, 7)
-        .padding(.top, 2)
-        .padding(.bottom, 9)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
         .tabDropTarget(workspace, shape: Rectangle())
     }
 

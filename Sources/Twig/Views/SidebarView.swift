@@ -308,7 +308,7 @@ struct SidebarView: View {
             }
         } primaryAction: { ids in
             if let ref = ref(ids.first) {
-                Task { await repo.checkout(ref) }
+                Task { await repo.checkout(ref, openExistingWorktree: true) }
             } else if let stash = stash(ids.first) {
                 repo.sheet = .applyStash(stash)
             } else if let worktree = worktree(ids.first), !worktree.isPrunable {
@@ -601,10 +601,17 @@ private struct BranchRow: View {
                 if ref.upstreamGone { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange).help("Upstream branch is gone") }
             }
             .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture().onEnded {
-                repo.sidebarSelection = ref.fullName
-                repo.reveal(ref)
-            })
+            .overlay {
+                BranchClickTarget(reference: ref.fullName) { count in
+                    if count == 2 {
+                        Task { await repo.checkout(ref, openExistingWorktree: true) }
+                    } else if count == 1 {
+                        repo.sidebarSelection = ref.fullName
+                        repo.reveal(ref)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
             // 与 Fork 一致：ahead/behind 保留，悬停时在其后出现过滤按钮；已过滤时一直显示蓝色漏斗。
             if hovering || filtered {
                 Button { repo.toggleFilter(ref) } label: {
@@ -626,6 +633,43 @@ private struct BranchRow: View {
         .foregroundStyle(.primary)
         .help(ref.name)
         .onHover { hovering = $0 }
+    }
+}
+
+/// List 的 primaryAction 使用当前选区。鼠标双击直接交给指针下的分支。
+private struct BranchClickTarget: NSViewRepresentable {
+    let reference: String
+    let click: (Int) -> Void
+
+    final class Target: NSView {
+        var click: ((Int) -> Void)?
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control) {
+                super.mouseDown(with: event)
+            } else {
+                click?(event.clickCount)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            if let event = NSApp.currentEvent,
+               event.type == .rightMouseDown || event.type == .rightMouseUp || event.modifierFlags.contains(.control) { return nil }
+            return super.hitTest(point)
+        }
+    }
+
+    func makeNSView(context: Context) -> Target {
+        let view = Target()
+        updateTarget(view)
+        return view
+    }
+
+    func updateNSView(_ view: Target, context: Context) { updateTarget(view) }
+
+    private func updateTarget(_ view: Target) {
+        view.identifier = NSUserInterfaceItemIdentifier(reference)
+        view.click = click
     }
 }
 
