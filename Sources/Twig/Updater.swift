@@ -91,7 +91,7 @@ final class Updater {
         let progress = ProgressPanel(title: "Downloading Twig \(version)…")
         progress.show()
         do {
-            let newApp = try await download(archive)
+            let newApp = try await download(archive, expectedVersion: version)
             progress.close()
             try relaunch(replacingWith: newApp)
         } catch {
@@ -106,7 +106,7 @@ final class Updater {
     }
 
     /// 下载并解压，校验包标识、版本与签名完整性，返回解压出的 Twig.app。
-    private func download(_ url: URL) async throws -> URL {
+    private func download(_ url: URL, expectedVersion: String) async throws -> URL {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("TwigUpdate-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var request = URLRequest(url: url, timeoutInterval: 120)
@@ -115,6 +115,7 @@ final class Updater {
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError("Download failed.") }
         let zip = work.appendingPathComponent("Twig.zip")
         try FileManager.default.moveItem(at: file, to: zip)
+        try await UpdateSignature.verify(zip, from: url)
         let unpacked = work.appendingPathComponent("unpacked", isDirectory: true)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path])
         guard let app = try FileManager.default.contentsOfDirectory(at: unpacked, includingPropertiesForKeys: nil)
@@ -122,10 +123,12 @@ final class Updater {
               let bundle = Bundle(url: app) else { throw UpdateError("The download does not contain Twig.app.") }
         guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else { throw UpdateError("The downloaded app is not Twig.") }
         let downloaded = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        guard downloaded == expectedVersion else { throw UpdateError("The downloaded version does not match the release.") }
         guard let new = AppVersion(downloaded), let old = AppVersion(currentVersion), new > old else {
             throw UpdateError("The downloaded app (\(downloaded)) is not newer than \(currentVersion).")
         }
-        try run("/usr/bin/codesign", ["--verify", "--deep", app.path])
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+        try UpdateSignature.verifyIdentity(of: app)
         return app
     }
 

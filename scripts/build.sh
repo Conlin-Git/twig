@@ -30,8 +30,12 @@ cp "$BIN" "$APP/Contents/MacOS/Twig"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns Resources/twig "$APP/Contents/Resources/"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-codesign --force --sign - "$APP" >/dev/null
-codesign --verify "$APP"
+# 去掉 SwiftPM 调试映射中的绝对路径，保留 .build 下的原始二进制。
+/usr/bin/strip -S "$APP/Contents/MacOS/Twig"
+# 固定品牌证书的公开指纹。缺少对应私钥时停止构建。
+source scripts/release.conf
+codesign --force --sign "$identity" "$APP" >/dev/null
+codesign --verify --deep --strict "$APP"
 echo "已生成 $APP"
 
 if $INSTALL; then

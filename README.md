@@ -116,4 +116,16 @@ TWIG_STRESS=1 swift test -c release --filter LargeRepositoryTests
 TWIG_BENCH=1 swift test -c release --filter PerformanceScenarios
 ```
 
-维护者发布新版时，先更新 `Resources/Info.plist` 中的 `CFBundleShortVersionString`，提交并推送，再执行 [发布脚本](scripts/release.sh)。脚本会为该版本创建 GitHub Release，附上供手动安装的 DMG 和供应用内更新的 ZIP。
+维护者发布新版时，先更新 `Resources/Info.plist` 中的 `CFBundleShortVersionString`，提交并推送，再执行 `./scripts/release.sh publish`。脚本会为该版本创建 GitHub Release，附上供手动安装的 DMG 和供应用内更新的 ZIP。
+
+## 签名与发版
+
+构建正式应用需要本项目的品牌证书和私钥。签名指纹、仓库与产物路径见 [release.conf](scripts/release.conf)。证书缺失时构建停止。请保留 Bundle ID 和签名身份，避免影响已有系统授权。自签名无法替代 Apple 公证。
+
+请把 Sparkle 的 `generate_keys` 和 `sign_update` 放在 `~/Library/Developer/Sparkle/bin`，或设置 `SPARKLE_BIN`。脚本使用钥匙串中的更新密钥，为每个安装包生成同名 `.sig`。应用内下载会在使用安装包前验证 Ed25519 签名。发布前递增版本号和构建号。
+
+```bash
+./scripts/release.sh package   # 只在本地构建、打包并验签
+./scripts/release.sh verify    # 复验本地产物
+./scripts/release.sh publish   # 提交并推送后，重新打包并创建 GitHub Release
+```
