@@ -101,7 +101,7 @@ final class DiffPreviewTests: XCTestCase {
                     _ arguments: [String], includes: [String], noIndex: Bool = false) async throws {
             let change = FileChange(path: file.lastPathComponent, kind: kind, staged: staged)
             let source = FileDiffSource(change, scope: scope, in: dir)
-            let preview = await source.preview()
+            let preview = try await source.preview()
             XCTAssertEqual(preview.last?.isPreviewLimit, true)
             for suffix in includes { XCTAssertFalse(preview.contains { $0.text.contains(suffix) }) }
             try await source.save(to: target)
@@ -142,7 +142,19 @@ final class DiffPreviewTests: XCTestCase {
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix(".twig-diff.") })
     }
 
+    func testReadOnlyGitCancellation() async throws {
+        try await checkCancellation { path, directory in
+            _ = try await Git.run(["hash-object", "--", path], in: directory, readOnly: true)
+        }
+    }
+
     func testCancelTerminatesGitWaitingForInput() async throws {
+        try await checkCancellation { path, directory in
+            _ = try await Git.diffPreview(["hash-object", "--", path], in: directory)
+        }
+    }
+
+    private func checkCancellation(_ read: @escaping (String, URL) async throws -> Void) async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -152,7 +164,7 @@ final class DiffPreviewTests: XCTestCase {
         let task = Task {
             defer { completed.fulfill() }
             do {
-                _ = try await Git.diffPreview(["hash-object", "--", fifo], in: dir)
+                try await read(fifo, dir)
                 XCTFail("Expected cancellation")
             } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
         }

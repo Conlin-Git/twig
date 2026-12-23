@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = AppDelegate()
 
     private var openedSomething = false
+    private var openingWindows: [[String]: WorkspaceOpening] = [:]
     /// 自检模式：不激活应用、窗口放到屏幕外，避免打扰正在使用电脑的人。
     var quiet = false
 
@@ -25,12 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Updater.shared.checkOnLaunchIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self, !self.openedSomething, WorkspaceWindowController.all.isEmpty else { return }
-            self.showWelcome(nil)
+            self.showDefaultWorkspace()
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showWelcome(nil) }
+        // 只剩最小化的窗口时交给系统恢复它，不再另开空窗口。
+        if !flag, WorkspaceWindowController.all.isEmpty { showDefaultWorkspace() }
         return true
     }
 
@@ -57,38 +59,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func open(_ request: OpenRequest, into target: WorkspaceWindowController? = nil) {
         openedSomething = true
+        let reusePending = request.placement == .newWindow && target == nil
+        if reusePending, let pending = openingWindows[request.paths], !pending.windowWasClosed { return }
+        let opening = WorkspaceOpening(placement: request.placement, target: target)
+        if reusePending { openingWindows[request.paths] = opening }
         Task { @MainActor in
-            var infos: [RepositoryInfo] = []
-            var errors: [String] = []
-            var seen = Set<URL>()
-            for result in await RepositoryInfo.resolvePaths(request.paths) {
-                do {
-                    let info = try result.get()
-                    if seen.insert(info.root).inserted { infos.append(info) }
-                } catch {
-                    errors.append(error.localizedDescription)
-                }
+            defer {
+                if reusePending, openingWindows[request.paths] === opening { openingWindows[request.paths] = nil }
             }
-            if !infos.isEmpty {
-                let controller: WorkspaceWindowController
-                if let target {
-                    controller = target
-                } else if request.placement == .newWindow,
-                          let existing = WorkspaceWindowController.containing(infos.map(\.root)) {
-                    // 要打开的仓库已全部在某个窗口里（如 Jiraboard 重复点击）：切到那个窗口和标签，不再新开。
-                    controller = existing
-                } else if let empty = WorkspaceWindowController.all.first(where: { $0.workspace.repositories.isEmpty }) {
-                    // 空状态窗口（Repository Manager）直接用来打开仓库，与 Fork 一致。
-                    controller = empty
-                } else if request.placement == .currentWindow, let front = WorkspaceWindowController.frontmost {
-                    controller = front
-                } else {
-                    controller = WorkspaceWindowController.make()
-                }
-                controller.add(infos)
-                controller.showWindow(nil)
-                controller.window?.makeKeyAndOrderFront(nil)
-                if !quiet { NSApp.activate() }
+            let results = await RepositoryInfo.resolvePaths(request.paths) { index, result in
+                if case .success(let info) = result { await opening.receive(info, at: index) }
+            }
+            opening.finish()
+            let errors = results.compactMap { result -> String? in
+                if case .failure(let error) = result { return error.localizedDescription }
+                return nil
             }
             if !errors.isEmpty { alert("Some folders could not be opened", errors.joined(separator: "\n")) }
         }
@@ -141,9 +126,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 没有仓库时显示 Fork 式的空窗口：侧边栏 Recent / Repositories，内容区为 Repository Manager。
     @objc func showWelcome(_ sender: Any?) {
         let controller = WorkspaceWindowController.all.first { $0.workspace.repositories.isEmpty } ?? WorkspaceWindowController.make()
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        controller.present()
         if !quiet { NSApp.activate() }
+    }
+
+    /// 启动或点程序坞图标重新打开时，恢复默认工作区上次的标签；没有可恢复的就是空窗口。
+    private func showDefaultWorkspace() {
+        showWelcome(nil)
+        WorkspaceWindowController.all.last?.restoreDefaultWorkspace()
     }
 
     @objc func showCommandLineHelp(_ sender: Any?) {
@@ -159,5 +149,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               Command line:
               \(cli) /repo/a /repo/b
               """)
+    }
+}
+
+extension NSWindow {
+    /// 自检窗口放到屏幕外，并排在桌面层级之下：系统会把离屏窗口的弹窗拉回屏幕内，弹窗沿用这个层级，同样不会露出来。
+    func placeQuietly() {
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        ignoresMouseEvents = true
+        animationBehavior = .none
+        setFrameOrigin(NSPoint(x: -12000, y: 80))
+    }
+}
+
+/// Routes a batch progressively while keeping tab order independent of filesystem response times.
+@MainActor
+final class WorkspaceOpening {
+    private let placement: OpenRequest.Placement
+    private var destination: WorkspaceWindowController?
+    private var presented: WorkspaceWindowController?
+    private var automaticSelection: UUID?
+    private var resolved: [URL: (index: Int, info: RepositoryInfo)] = [:]
+    private var originalRoots = Set<URL>()
+    private var delivered = Set<URL>()
+
+    init(placement: OpenRequest.Placement, target: WorkspaceWindowController?) {
+        self.placement = placement
+        destination = target
+    }
+
+    var windowWasClosed: Bool {
+        guard let presented else { return false }
+        return !WorkspaceWindowController.all.contains { $0 === presented }
+    }
+
+    func receive(_ info: RepositoryInfo, at index: Int) {
+        if let old = resolved[info.root], old.index <= index { return }
+        resolved[info.root] = (index, info)
+        let ordered = resolved.values.sorted { $0.index < $1.index }.map(\.info)
+        if windowWasClosed { return }
+        if destination == nil {
+            if placement == .newWindow, let existing = WorkspaceWindowController.containing(ordered.map(\.root)) {
+                // This window can display the first result already. Don't add tabs until routing is certain.
+                if presented !== existing, let first = existing.workspace.repositories.first(where: { $0.info.root == ordered[0].root }) {
+                    existing.workspace.select(first.id)
+                    present(existing)
+                }
+                return
+            }
+            destination = WorkspaceWindowController.all.first { $0.workspace.repositories.isEmpty }
+                ?? (placement == .currentWindow ? WorkspaceWindowController.frontmost : nil)
+                ?? WorkspaceWindowController.make()
+        }
+        guard let controller = destination, WorkspaceWindowController.all.contains(where: { $0 === controller }) else { return }
+        if delivered.isEmpty { originalRoots = Set(controller.workspace.repositories.map(\.info.root)) }
+        let new = ordered.filter { !delivered.contains($0.root) }
+        if !new.isEmpty {
+            controller.add(new, selectFirst: delivered.isEmpty)
+            delivered.formUnion(new.map(\.root))
+        }
+        controller.workspace.orderNewTabs(ordered.map(\.root).filter { !originalRoots.contains($0) })
+        present(controller)
+    }
+
+    func finish() {
+        guard let presented, WorkspaceWindowController.all.contains(where: { $0 === presented }),
+              presented.workspace.selectedID == automaticSelection,
+              let first = resolved.values.min(by: { $0.index < $1.index }),
+              let tab = presented.workspace.repositories.first(where: { $0.info.root == first.info.root }) else { return }
+        presented.workspace.select(tab.id)
+    }
+
+    private func present(_ controller: WorkspaceWindowController) {
+        guard presented !== controller else { return }
+        presented = controller
+        automaticSelection = controller.workspace.selectedID
+        if AppDelegate.shared.quiet { controller.window?.orderBack(nil); return }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
     }
 }

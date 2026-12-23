@@ -77,41 +77,55 @@ struct RepositoryWatchPaths {
 }
 
 /// 逐文件监听。队列溢出、根目录移动等事件必须重新读取完整状态。
+/// 用完后在主线程调用 stop()；deinit 只兜底没有显式停止的情况。
 final class DirectoryWatcher {
+    /// 事件流自己持有回调，监听器释放时不会让还在主线程排队的回调访问已释放的对象。
+    private final class Handler {
+        let onChange: ([String], Bool) -> Void
+        init(_ onChange: @escaping ([String], Bool) -> Void) { self.onChange = onChange }
+    }
+
     private var stream: FSEventStreamRef?
-    private let onChange: ([String], Bool) -> Void
 
     init(paths: [String], onChange: @escaping ([String], Bool) -> Void) {
-        self.onChange = onChange
-        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
-                                           retain: nil, release: nil, copyDescription: nil)
+        let handler = Handler(onChange)
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(handler).toOpaque(), retain: { info in
+            if let info { _ = Unmanaged<Handler>.fromOpaque(info).retain() }
+            return info
+        }, release: { info in
+            if let info { Unmanaged<Handler>.fromOpaque(info).release() }
+        }, copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info else { return }
-            let watcher = Unmanaged<DirectoryWatcher>.fromOpaque(info).takeUnretainedValue()
+            let handler = Unmanaged<Handler>.fromOpaque(info).takeUnretainedValue()
             // 一次全量刷新比在主线程逐个转换和分类成千上万条路径更便宜。
-            if count > 4_096 { watcher.onChange([], true); return }
+            if count > 4_096 { handler.onChange([], true); return }
             let invalidate = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
                 | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
             let needsFullScan = UnsafeBufferPointer(start: flags, count: count).contains { $0 & invalidate != 0 }
-            if needsFullScan { watcher.onChange([], true); return }
-            guard let list = unsafeBitCast(paths, to: NSArray.self) as? [String] else { watcher.onChange([], true); return }
-            watcher.onChange(list, false)
+            if needsFullScan { handler.onChange([], true); return }
+            guard let list = unsafeBitCast(paths, to: NSArray.self) as? [String] else { handler.onChange([], true); return }
+            handler.onChange(list, false)
         }
-        stream = FSEventStreamCreate(nil, callback, &context, paths as CFArray,
-                                     FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.4,
-                                     FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
-                                         | kFSEventStreamCreateFlagWatchRoot))
+        stream = withExtendedLifetime(handler) {
+            FSEventStreamCreate(nil, callback, &context, paths as CFArray,
+                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.4,
+                                FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
+                                    | kFSEventStreamCreateFlagWatchRoot))
+        }
         if let stream {
             FSEventStreamSetDispatchQueue(stream, .main)
             FSEventStreamStart(stream)
         }
     }
 
-    deinit {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
     }
+
+    deinit { stop() }
 }

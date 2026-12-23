@@ -70,6 +70,7 @@ final class ToolbarActionViewTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = view
+        window.placeQuietly()
         window.orderBack(nil)
         view.layoutSubtreeIfNeeded()
         let button = try XCTUnwrap(view.subviews.compactMap { $0 as? NSButton }.first)
@@ -123,6 +124,7 @@ final class ToolbarActionViewTests: XCTestCase {
             let item = ToolbarActionView.toolbarItem(for: source)
             let view = try XCTUnwrap(item.view)
             window.contentView = view
+            window.placeQuietly()
             window.orderBack(nil)
             let buttons = view.subviews.compactMap { $0 as? NSButton }
             XCTAssertEqual(buttons.count, split ? 2 : 1)
@@ -170,6 +172,7 @@ final class ToolbarActionViewTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = view
+        window.placeQuietly()
         window.orderBack(nil)
         view.layoutSubtreeIfNeeded()
         let arrow = try XCTUnwrap(view.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Branch menu" })

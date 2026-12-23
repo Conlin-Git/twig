@@ -109,6 +109,7 @@ final class LargeRepositoryTests: XCTestCase {
         let window = NSPanel(contentRect: NSRect(x: -10_000, y: -10_000, width: 1100, height: 740),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.contentView = host
+        window.placeQuietly()
         window.orderBack(nil)
         defer { window.orderOut(nil) }
         host.layoutSubtreeIfNeeded()
@@ -137,9 +138,9 @@ final class LargeRepositoryTests: XCTestCase {
         let menu = try XCTUnwrap(tableDelegate.menu(for: list.selectedRowIndexes))
         XCTAssertNotNil(menu.item(withTitle: "Stash 2 Files…"))
         XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Discard Changes…")).isEnabled)
-        XCTAssertTrue(tableDelegate.toggleFolder(0))
+        XCTAssertTrue(tableDelegate.clickFolder(0, in: list))
         XCTAssertEqual(model.unstagedRows.count, 1001)
-        XCTAssertTrue(tableDelegate.toggleFolder(0))
+        XCTAssertTrue(tableDelegate.clickFolder(0, in: list))
         XCTAssertEqual(model.unstagedRows.count, 12001)
 
         try FileManager.default.removeItem(at: extra)

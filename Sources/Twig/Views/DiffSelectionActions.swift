@@ -4,37 +4,8 @@ import TwigCore
 enum DiffSelectionCommand { case history, copy, discard }
 struct DiffSelectionActions {
     let canPatch, canDiscard: Bool
-    let run: (DiffSelectionCommand, DiffLine) -> Void
-}
-
-private struct DiffActionsKey: EnvironmentKey {
-    static let defaultValue: DiffSelectionActions? = nil
-}
-extension EnvironmentValues {
-    var diffSelectionActions: DiffSelectionActions? {
-        get { self[DiffActionsKey.self] }
-        set { self[DiffActionsKey.self] = newValue }
-    }
-}
-
-struct DiffSelectionMenu: ViewModifier {
-    let line: DiffLine?
-    @Environment(\.diffSelectionActions) private var actions
-    func body(content: Content) -> some View {
-        if let actions, let line, line.kind != .meta {
-            let editable = line.kind != .context && actions.canPatch
-            content.contextMenu {
-                Button("History for Selected Lines…") { actions.run(.history, line) }
-                if editable {
-                    Button("Copy as Patch") { actions.run(.copy, line) }
-                    if actions.canDiscard {
-                        Divider()
-                        Button("Discard Changes…", role: .destructive) { actions.run(.discard, line) }
-                    }
-                }
-            }
-        } else { content }
-    }
+    /// 参数依次为命令、指针所在行、正文中选中的行（没有选中时为空）。
+    let run: (DiffSelectionCommand, DiffLine, [DiffLine]) -> Void
 }
 
 struct LineHistoryRequest: Identifiable {
@@ -79,7 +50,7 @@ struct SelectedLineHistorySheet: View {
         .padding(14).frame(width: 640, height: 420)
         .task {
             do {
-                guard await request.source.preview(options: request.options) == request.preview else {
+                guard try await request.source.preview(options: request.options) == request.preview else {
                     throw NSError(domain: "Twig.LineHistory", code: 1, userInfo: [NSLocalizedDescriptionKey: "The diff has changed. Reopen line history from the refreshed file."])
                 }
                 let result = try await SelectedLineHistory.load(source: request.source, selected: request.selected)

@@ -726,9 +726,9 @@ final class OperationsTests: XCTestCase {
         XCTAssertEqual(files.map(\.group), [.staged, .unstaged, .untracked])
         XCTAssertEqual(files[0].file.oldPath, "sample")
         XCTAssertEqual(files[0].file.path, "renamed")
-        let tracked = await files[1].source(in: repo).preview()
+        let tracked = try await files[1].source(in: repo).preview()
         XCTAssertTrue(tracked.contains { $0.kind == .added && $0.text.contains("worktree") })
-        let untracked = await files[2].source(in: repo).preview()
+        let untracked = try await files[2].source(in: repo).preview()
         XCTAssertTrue(untracked.contains { $0.text.contains("Binary") })
     }
 

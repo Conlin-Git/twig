@@ -7,17 +7,26 @@ struct SheetFrame<Content: View, Footer: View>: View {
     let subtitle: String
     let actionTitle: String
     let actionDisabled: Bool
+    /// 破坏性操作不响应 Return，需要明确点按钮。
+    let isDestructive: Bool
+    /// 执行前的二次确认；返回 false 时弹窗保持打开。
+    let confirmation: (() async -> Bool)?
     let footer: Footer
     let action: () -> Void
     let content: Content
+    @State private var confirming = false
+    @Environment(\.repositoryBusy) private var busy
     @Environment(\.dismiss) private var dismiss
 
-    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool,
+    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool, isDestructive: Bool = false,
+         confirmation: (() async -> Bool)? = nil,
          @ViewBuilder footer: () -> Footer, action: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
         self.subtitle = subtitle
         self.actionTitle = actionTitle
         self.actionDisabled = actionDisabled
+        self.isDestructive = isDestructive
+        self.confirmation = confirmation
         self.footer = footer()
         self.action = action
         self.content = content()
@@ -38,12 +47,11 @@ struct SheetFrame<Content: View, Footer: View>: View {
                     footer
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button(actionTitle) {
-                        dismiss()
-                        action()
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(actionDisabled)
+                    // 仓库正忙时提交会被拒绝，先留住输入。
+                    Button(actionTitle, role: isDestructive ? .destructive : nil, action: submit)
+                        .keyboardShortcut(isDestructive ? nil : .defaultAction)
+                        .disabled(actionDisabled || busy || confirming)
+                        .help(busy ? "Wait for the current operation to finish" : "")
                 }
             }
         }
@@ -52,13 +60,54 @@ struct SheetFrame<Content: View, Footer: View>: View {
         .padding(.vertical, 18)
         .frame(width: 480)
     }
+
+    private func submit() {
+        guard let confirmation else {
+            dismiss()
+            action()
+            return
+        }
+        confirming = true
+        Task {
+            let confirmed = await confirmation()
+            confirming = false
+            guard confirmed else { return }
+            dismiss()
+            action()
+        }
+    }
 }
 
 extension SheetFrame where Footer == EmptyView {
-    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool,
+    init(title: String, subtitle: String, actionTitle: String, actionDisabled: Bool, isDestructive: Bool = false,
+         confirmation: (() async -> Bool)? = nil,
          action: @escaping () -> Void, @ViewBuilder content: () -> Content) {
-        self.init(title: title, subtitle: subtitle, actionTitle: actionTitle, actionDisabled: actionDisabled,
-                  footer: { EmptyView() }, action: action, content: content)
+        self.init(title: title, subtitle: subtitle, actionTitle: actionTitle, actionDisabled: actionDisabled, isDestructive: isDestructive,
+                  confirmation: confirmation, footer: { EmptyView() }, action: action, content: content)
+    }
+}
+
+extension View {
+    /// 弹窗出现时聚焦主输入框，已有内容全部选中，可以直接改写。
+    func focusedOnAppear() -> some View { modifier(FocusOnAppear()) }
+}
+
+private struct FocusOnAppear: ViewModifier {
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content.focused($focused).onAppear { focused = true }
+    }
+}
+
+/// 破坏性选项的风险说明。
+struct RiskNote: View {
+    let text: String
+    var body: some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .symbolRenderingMode(.multicolor)
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -128,13 +177,21 @@ struct PushSheet: View {
     @State private var remoteBranch = ""
     @State private var setUpstream = false
     @State private var pushTags = false
-    @State private var force = false
+    @State var force = false
 
     private var branch: BranchRef? { repo.localBranches.first { $0.name == local } }
+    private var error: String? {
+        let name = remoteBranch.trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : RefName.validationError(name)
+    }
 
     var body: some View {
-        SheetFrame(title: "Push", subtitle: "Push your local changes to remote repository", actionTitle: "Push",
-                   actionDisabled: branch == nil || remote.isEmpty || remoteBranch.trimmingCharacters(in: .whitespaces).isEmpty) {
+        SheetFrame(title: "Push", subtitle: "Push your local changes to remote repository", actionTitle: force ? "Force Push" : "Push",
+                   actionDisabled: branch == nil || remote.isEmpty || remoteBranch.trimmingCharacters(in: .whitespaces).isEmpty || error != nil,
+                   isDestructive: force, confirmation: force ? {
+                       await repo.confirm("Force push '\(local)' to '\(remote)/\(remoteBranch.trimmingCharacters(in: .whitespaces))'?",
+                                          "Commits on the remote branch that are not in your local branch will be lost.", "Force Push", destructive: true)
+                   } : nil) {
             guard let branch else { return }
             let tags = pushTags, forcePush = force
             Task {
@@ -163,6 +220,7 @@ struct PushSheet: View {
                             Text("/").foregroundStyle(.secondary)
                             TextField("", text: $remoteBranch, prompt: Text("Remote branch"))
                                 .textFieldStyle(.roundedBorder)
+                                .focusedOnAppear()
                         }
                     }
                     GridRow {
@@ -177,6 +235,8 @@ struct PushSheet: View {
                 if repo.remotes.isEmpty {
                     Text("This repository has no remotes.").foregroundStyle(.red)
                 }
+                if let error { Text(error).font(.callout).foregroundStyle(.red) }
+                if force { RiskNote(text: "Force push replaces the remote branch with your local one.") }
                 if let branch, branch.ahead == 0, branch.upstream != nil, !branch.upstreamGone {
                     Text("Branch is up to date with \(branch.upstream ?? "").").foregroundStyle(.secondary).font(.callout)
                 }
@@ -285,14 +345,24 @@ struct PullSheet: View {
 struct CheckoutRemoteSheet: View {
     @ObservedObject var repo: RepositoryModel
     let ref: BranchRef
-    @State private var name = ""
+    @State private var name: String
 
-    private var conflict: Bool { repo.localBranches.contains { $0.name == name.trimmingCharacters(in: .whitespaces) } }
+    init(repo: RepositoryModel, ref: BranchRef) {
+        self.repo = repo
+        self.ref = ref
+        _name = State(initialValue: ref.branchName)
+    }
+
+    private var error: String? {
+        let value = name.trimmingCharacters(in: .whitespaces)
+        if repo.localBranches.contains(where: { $0.name == value }) { return "A local branch with this name already exists." }
+        return value.isEmpty ? nil : RefName.validationError(value)
+    }
 
     var body: some View {
         SheetFrame(title: "Track Remote Branch", subtitle: "Creates new local branch which tracks remote branch",
                    actionTitle: "Track",
-                   actionDisabled: name.trimmingCharacters(in: .whitespaces).isEmpty || conflict) {
+                   actionDisabled: name.trimmingCharacters(in: .whitespaces).isEmpty || error != nil) {
             let localName = name.trimmingCharacters(in: .whitespaces)
             Task { await repo.checkoutRemote(ref, as: localName) }
         } content: {
@@ -301,7 +371,7 @@ struct CheckoutRemoteSheet: View {
                 FieldRow(label: "Local branch") {
                     HStack(spacing: 5) {
                         BranchGlyph(size: 12).foregroundStyle(.secondary)
-                        TextField("", text: $name).textFieldStyle(.plain)
+                        TextField("", text: $name).textFieldStyle(.plain).focusedOnAppear()
                     }
                     .padding(.horizontal, 6)
                     .frame(height: 24)
@@ -309,11 +379,8 @@ struct CheckoutRemoteSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.25)))
                 }
             }
-            if conflict {
-                Text("A local branch with this name already exists.").font(.callout).foregroundStyle(.red)
-            }
+            if let error { Text(error).font(.callout).foregroundStyle(.red) }
         }
-        .onAppear { name = ref.branchName }
     }
 }
 
@@ -337,8 +404,7 @@ struct ErrorSheet: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
             HStack {
                 Button("Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(failure.message, forType: .string)
+                    Clipboard.copy(failure.message)
                 }
                 Spacer()
                 Button("OK") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -346,5 +412,6 @@ struct ErrorSheet: View {
         }
         .padding(20)
         .frame(width: 560)
+        .onExitCommand { dismiss() }
     }
 }

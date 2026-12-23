@@ -319,8 +319,25 @@ public struct DiffLine: Identifiable, Hashable, Sendable {
     public internal(set) var tabbedText: String?
     public internal(set) var hasCarriageReturn = false
 
+    /// 原始内容：保留制表符，不含行尾回车。text 则把每个制表符展开成 4 个空格，用于比较和测宽。
+    public var sourceText: String { tabbedText ?? text }
+
+    /// highlight 对应到 sourceText 的 UTF-16 区间。
+    public var sourceHighlight: NSRange? {
+        guard let highlight, !highlight.isEmpty else { return nil }
+        var column = 0, offset = 0, start: Int?
+        for character in sourceText {
+            let end = column + (character == "\t" ? 4 : 1)
+            if start == nil, end > highlight.lowerBound { start = offset }
+            offset += character.utf16.count
+            column = end
+            if column >= highlight.upperBound { break }
+        }
+        return start.map { NSRange(location: $0, length: offset - $0) }
+    }
+
     public var visibleWhitespace: String {
-        (tabbedText ?? text).replacingOccurrences(of: " ", with: "·").replacingOccurrences(of: "\t", with: "→   ")
+        sourceText.replacingOccurrences(of: " ", with: "·").replacingOccurrences(of: "\t", with: "→   ")
             + (hasCarriageReturn ? "␍" : "")
     }
 }

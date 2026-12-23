@@ -23,6 +23,9 @@ public enum RepositoryTool: String, CaseIterable, Identifiable, Sendable {
         case addSubmodule = "Add Submodule", updateSubmodule = "Initialize / Update", syncSubmodule = "Sync URLs"
         case saveSetting = "Set Repository Value", unsetSetting = "Use Inherited Value"
         public var id: Self { self }
+
+        /// 需要连接远程，执行期间可以取消。
+        public var usesNetwork: Bool { [.lfsFetch, .lfsPull, .lfsPush, .addSubmodule, .updateSubmodule].contains(self) }
     }
 
     public enum FlowKind: String, CaseIterable, Sendable { case feature, release, hotfix }
@@ -144,15 +147,18 @@ public enum RepositoryTool: String, CaseIterable, Identifiable, Sendable {
         case .lfsFetch, .lfsPull, .lfsPush:
             let remotes = try await Git.run(["remote"], in: directory, readOnly: true).text.split(separator: "\n").map(String.init)
             guard !input.remote.hasPrefix("-"), remotes.contains(input.remote) else { throw error("Choose a configured remote.") }
-            if action == .lfsPush {
-                args = ["lfs", "push", input.remote, "HEAD"]
-            } else {
-                args = ["lfs", action == .lfsFetch ? "fetch" : "pull", input.remote]
+            if action == .lfsPull {
+                // 等同于 git lfs pull，分成可取消的下载和不可打断的检出。
+                let fetched = try await Git.run(["lfs", "fetch", input.remote], in: directory)
+                let checkedOut = try await Git.run(["lfs", "checkout"], in: directory)
+                return [fetched.text, fetched.errorText, checkedOut.text, checkedOut.errorText].filter { !$0.isEmpty }.joined(separator: "\n")
             }
+            args = action == .lfsPush ? ["lfs", "push", input.remote, "HEAD"] : ["lfs", "fetch", input.remote]
         case .bisectStart:
             guard !(try await bisecting(in: directory)) else { throw error("A bisect session is already active.") }
             try await cleanTrackedFiles(in: directory)
-            func commit(_ revision: String) async throws -> String {
+            func commit(_ value: String) async throws -> String {
+                let revision = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !revision.isEmpty else { throw error("Choose both a known good and a known bad revision.") }
                 return try await Git.run(["rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
                                          in: directory, readOnly: true).text.trimmingCharacters(in: .newlines)

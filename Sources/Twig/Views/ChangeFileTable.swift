@@ -6,6 +6,7 @@ struct WorkingFileDisplay: Equatable {
     let version: Int
     let filter: String
     let flat: Bool
+    var collapsed: Set<String> = []
     var custom: Bool { flat || !filter.isEmpty }
 }
 
@@ -14,9 +15,11 @@ struct ChangeFileTable: NSViewRepresentable {
     @ObservedObject var repo: RepositoryModel
     let staged: Bool
     let display: WorkingFileDisplay
-    let ready: Bool
     let rows: [FileTreeRow]
     let preview: (FileChange) -> Void
+    let toggleFolder: (String) -> Void
+    /// 选中文件夹时传入路径，选中文件或取消选中时为 nil。
+    let selectFolder: (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(repo: repo, staged: staged) }
 
@@ -38,7 +41,9 @@ struct ChangeFileTable: NSViewRepresentable {
         table.delegate = coordinator
         table.dataSource = coordinator
         table.target = coordinator
-        table.toggleFolder = { [weak coordinator] row in coordinator?.toggleFolder(row) == true }
+        table.navigate = { [weak coordinator, weak table] key in table.map { coordinator?.navigate(key, in: $0) == true } ?? false }
+        table.clickFolder = { [weak coordinator, weak table] row in table.map { coordinator?.clickFolder(row, in: $0) == true } ?? false }
+        table.selectedPaths = { [weak coordinator, weak table] in table.flatMap { coordinator?.paths(at: $0.selectedRowIndexes) } ?? [] }
         table.doubleAction = #selector(Coordinator.openSelection(_:))
         table.previewSelection = { [weak coordinator] rows in coordinator?.showPreview(rows) }
         table.fileMenu = { [weak coordinator] indexes in coordinator?.menu(for: indexes) }
@@ -55,18 +60,23 @@ struct ChangeFileTable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
         context.coordinator.preview = preview
-        context.coordinator.update(table, display: display, ready: ready, rows: rows)
+        context.coordinator.onToggleFolder = toggleFolder
+        context.coordinator.onSelectFolder = selectFolder
+        context.coordinator.update(table, display: display, rows: rows)
     }
 
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let repo: RepositoryModel
         let staged: Bool
         var preview: ((FileChange) -> Void)?
+        var onToggleFolder: ((String) -> Void)?
+        var onSelectFolder: ((String?) -> Void)?
         private var rows: [FileTreeRow] = []
         private var positions: [String: Int] = [:]
         private var display: WorkingFileDisplay?
-        private var ready = false
         private var lastSelection: Set<String> = []
+        /// 选中的文件夹行。文件选区保持不变，右侧继续显示原来的 diff。
+        private var folder: String? { didSet { if oldValue != folder { onSelectFolder?(folder.map { String($0.dropFirst(2)) }) } } }
         private var updating = false
 
         init(repo: RepositoryModel, staged: Bool) {
@@ -74,21 +84,25 @@ struct ChangeFileTable: NSViewRepresentable {
             self.staged = staged
         }
 
-        func update(_ table: NSTableView, display next: WorkingFileDisplay, ready isReady: Bool, rows newRows: [FileTreeRow]) {
-            let rowsChanged = display != next || ready != isReady
+        func update(_ table: NSTableView, display next: WorkingFileDisplay, rows newRows: [FileTreeRow]) {
+            let rowsChanged = display != next
             let ids = repo.selectedChangeIDs
             guard rowsChanged || lastSelection != ids else { return }
             updating = true
             defer { updating = false }
             if rowsChanged {
                 display = next
-                ready = isReady
                 rows = newRows
                 positions.removeAll(keepingCapacity: true)
                 for (index, row) in rows.enumerated() { positions[row.id] = index }
                 table.reloadData()
             }
-            let selection = IndexSet(ids.compactMap { positions[$0] })
+            if folder.map({ lastSelection != ids || positions[$0] == nil }) == true {
+                // 正处于 SwiftUI 更新中，状态留到下一轮再改。
+                DispatchQueue.main.async { [weak self] in self?.folder = nil }
+            }
+            let kept = lastSelection == ids ? folder.flatMap { positions[$0] } : nil
+            let selection = kept.map { IndexSet(integer: $0) } ?? IndexSet(ids.compactMap { positions[$0] })
             if table.selectedRowIndexes != selection {
                 table.selectRowIndexes(selection, byExtendingSelection: false)
                 if lastSelection != ids, selection.count == 1, let row = selection.first {
@@ -107,29 +121,72 @@ struct ChangeFileTable: NSViewRepresentable {
             return cell
         }
 
-        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-            if case .file = rows[row].kind { return true }
-            return false
+        /// 文件夹只能单独选中，多选时略过。
+        func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
+            guard proposed.count > 1 else { return proposed }
+            return proposed.filteredIndexSet { rows.indices.contains($0) && rows[$0].isFile }
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !updating, let table = notification.object as? NSTableView else { return }
+            if table.selectedRowIndexes.count == 1, let row = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil, !row.isFile {
+                folder = row.id
+                return
+            }
+            folder = nil
             let ids = Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil })
             let previous = repo.selectedChangeIDs.filter { $0.hasPrefix(staged ? "S:" : "U:") }
             if previous != ids { repo.selectedChangeIDs = ids }
         }
 
-        func toggleFolder(_ row: Int) -> Bool {
+        /// 单击文件夹：选中它并展开或收起，列表获得焦点。
+        func clickFolder(_ row: Int, in table: NSTableView) -> Bool {
             guard rows.indices.contains(row), case .folder(let path) = rows[row].kind else { return false }
-            let key = (staged ? "S|" : "U|") + path
-            if repo.collapsedFolders.contains(key) { repo.collapsedFolders.remove(key) }
-            else { repo.collapsedFolders.insert(key) }
+            table.window?.makeFirstResponder(table)
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            onToggleFolder?(path)
+            return true
+        }
+
+        private func isCollapsed(_ row: Int) -> Bool {
+            row + 1 == rows.count || rows[row + 1].depth <= rows[row].depth
+        }
+
+        /// 左键收起文件夹或回到上级，右键展开或进入下级，回车切换展开状态。
+        func navigate(_ key: NSEvent.SpecialKey, in table: NSTableView) -> Bool {
+            guard table.selectedRowIndexes.count == 1, rows.indices.contains(table.selectedRow) else { return false }
+            let index = table.selectedRow
+            func select(_ row: Int) {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                table.scrollRowToVisible(row)
+            }
+            if case .folder(let path) = rows[index].kind {
+                switch key {
+                case .carriageReturn, .enter: onToggleFolder?(path); return true
+                case .leftArrow where !isCollapsed(index), .rightArrow where isCollapsed(index): onToggleFolder?(path); return true
+                case .rightArrow: select(index + 1); return true
+                default: break
+                }
+            }
+            guard key == .leftArrow, let parent = rows[..<index].lastIndex(where: { $0.depth < rows[index].depth }) else { return false }
+            select(parent)
             return true
         }
 
         @objc func openSelection(_ table: NSTableView) {
             let selected = files(at: table.selectedRowIndexes)
-            if !selected.isEmpty { transfer(selected) }
+            if !selected.isEmpty, !repo.isBusy { transfer(selected) }
+        }
+
+        /// ⌘C 复制的路径：所选文件，或选中的文件夹。
+        func paths(at indexes: IndexSet) -> [String] {
+            indexes.compactMap { index in
+                guard rows.indices.contains(index) else { return nil }
+                switch rows[index].kind {
+                case .file(let file): return file.path
+                case .folder(let path): return path
+                }
+            }
         }
 
         private func files(at indexes: IndexSet) -> [FileChange] {
@@ -146,14 +203,39 @@ struct ChangeFileTable: NSViewRepresentable {
             Task { staged ? await repo.unstage(files) : await repo.stage(files) }
         }
 
+        /// 文件夹菜单作用于其中的全部文件；过滤时只作用于匹配的文件。
+        private func folderMenu(_ path: String) -> NSMenu {
+            let all = (staged ? repo.status.staged : repo.status.unstaged).filter { $0.path.hasPrefix(path + "/") }
+            let files = FileTree.matchingFiles(all, query: display?.filter ?? "")
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let enabled = !repo.isBusy && !files.isEmpty
+            menu.addItem(MenuAction(staged ? "Unstage Folder" : "Stage Folder", enabled: enabled) { self.transfer(files) })
+            if !staged {
+                let conflicted = files.contains { $0.kind == .conflicted }
+                menu.addItem(MenuAction("Discard Changes…", enabled: enabled && !conflicted) { Task { await self.repo.discard(files) } })
+            }
+            menu.addItem(.separator())
+            menu.addItem(MenuAction("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([self.repo.directory.appendingPathComponent(path)])
+            })
+            menu.addItem(.separator())
+            menu.addItem(MenuAction("Copy Full Path") { Clipboard.copy(self.repo.directory.appendingPathComponent(path).path) })
+            menu.addItem(MenuAction("Copy Path") { Clipboard.copy(path) })
+            return menu
+        }
+
         func menu(for indexes: IndexSet) -> NSMenu? {
+            if indexes.count == 1, let index = indexes.first, rows.indices.contains(index), case .folder(let path) = rows[index].kind {
+                return folderMenu(path)
+            }
             let files = files(at: indexes)
             guard let first = files.first else { return nil }
             let menu = NSMenu()
             menu.autoenablesItems = false
             let busy = repo.isBusy, conflicted = files.contains { $0.kind == .conflicted }
-            menu.addItem(FileAction("Quick Look Changes", enabled: files.count == 1 && !conflicted) { self.preview?(first) })
-            menu.addItem(FileAction("Open") { self.repo.open(files) })
+            menu.addItem(MenuAction("Quick Look Changes", enabled: files.count == 1 && !conflicted) { self.preview?(first) })
+            menu.addItem(MenuAction("Open") { self.repo.open(files) })
             if files.count == 1 {
                 let url = self.repo.directory.appendingPathComponent(first.path)
                 let applications = NSWorkspace.shared.urlsForApplications(toOpen: url)
@@ -162,7 +244,7 @@ struct ChangeFileTable: NSViewRepresentable {
                     choices.autoenablesItems = false
                     for app in applications {
                         let title = FileManager.default.displayName(atPath: app.path)
-                        choices.addItem(FileAction(title) {
+                        choices.addItem(MenuAction(title) {
                             NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) { _, error in
                                 if let error { Task { @MainActor in self.repo.failure = .init(title: "Open With", message: error.localizedDescription) } }
                             }
@@ -173,82 +255,80 @@ struct ChangeFileTable: NSViewRepresentable {
                     menu.addItem(item)
                 }
             }
-            menu.addItem(FileAction("External Diff…", enabled: !busy && !conflicted && first.kind != .untracked) {
+            menu.addItem(MenuAction("External Diff…", enabled: !busy && !conflicted && first.kind != .untracked) {
                 Task { await self.repo.openExternalDiff(files, staged: self.staged) }
             })
-            menu.addItem(FileAction("Show in Finder") {
+            menu.addItem(MenuAction("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting(files.map { self.repo.directory.appendingPathComponent($0.path) })
             })
             menu.addItem(.separator())
             if files.count == 1, let head = repo.headSHA, ![.untracked, .added].contains(first.kind) {
                 let path = first.oldPath ?? first.path
-                menu.addItem(FileAction("File History…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: false) })
-                menu.addItem(FileAction("Blame / Timeline…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: true) })
+                menu.addItem(MenuAction("File History…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: false) })
+                menu.addItem(MenuAction("Blame / Timeline…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: true) })
                 menu.addItem(.separator())
             }
-            menu.addItem(FileAction(staged ? "Unstage" : "Stage", enabled: !busy) { self.transfer(files) })
+            menu.addItem(MenuAction(staged ? "Unstage" : "Stage", enabled: !busy) { self.transfer(files) })
             if staged {
-                menu.addItem(FileAction("Unstage All", enabled: !busy) { Task { await self.repo.unstageAll() } })
+                menu.addItem(MenuAction("Unstage All", enabled: !busy) { Task { await self.repo.unstageAll() } })
             } else {
-                menu.addItem(FileAction("Discard Changes…", enabled: !busy && !conflicted) { Task { await self.repo.discard(files) } })
-                menu.addItem(FileAction("Stage All", enabled: !busy) { Task { await self.repo.stageAll() } })
+                menu.addItem(MenuAction("Discard Changes…", enabled: !busy && !conflicted) { Task { await self.repo.discard(files) } })
+                menu.addItem(MenuAction("Stage All", enabled: !busy) { Task { await self.repo.stageAll() } })
                 menu.addItem(.separator())
                 let ignore = NSMenu()
                 ignore.autoenablesItems = false
                 let pattern = IgnoreRule.file(first.path)
-                ignore.addItem(FileAction("Ignore \(first.fileName)") { Task { await self.repo.ignore(pattern) } })
+                ignore.addItem(MenuAction("Ignore \(first.fileName)") { Task { await self.repo.ignore(pattern) } })
                 if let suffix = IgnoreRule.fileExtension(first.path) {
-                    ignore.addItem(FileAction("Ignore All .\((first.path as NSString).pathExtension) Files…") { self.repo.sheet = .ignore(suffix) })
+                    ignore.addItem(MenuAction("Ignore All .\((first.path as NSString).pathExtension) Files…") { self.repo.sheet = .ignore(suffix) })
                 }
                 ignore.addItem(.separator())
-                ignore.addItem(FileAction("Custom Pattern…") { self.repo.sheet = .ignore(pattern) })
+                ignore.addItem(MenuAction("Custom Pattern…") { self.repo.sheet = .ignore(pattern) })
                 let parent = NSMenuItem(title: "Ignore", action: nil, keyEquivalent: "")
                 parent.submenu = ignore
                 parent.isEnabled = !busy && files.count == 1
                 menu.addItem(parent)
             }
             menu.addItem(.separator())
-            menu.addItem(FileAction("Stash \(files.count) File\(files.count == 1 ? "" : "s")…", enabled: !busy && !repo.isMerging && !conflicted) {
+            menu.addItem(MenuAction("Stash \(files.count) File\(files.count == 1 ? "" : "s")…", enabled: !busy && !repo.isMerging && !conflicted) {
                 self.repo.sheet = .saveStash(files)
             })
-            menu.addItem(FileAction("Save as Patch…", enabled: !busy && !conflicted) { self.repo.savePatch(files) })
+            menu.addItem(MenuAction("Save as Patch…", enabled: !busy && !conflicted) { self.repo.savePatch(files) })
             menu.addItem(.separator())
-            menu.addItem(FileAction("Copy Full Path") {
+            menu.addItem(MenuAction("Copy Full Path") {
                 let paths = files.map { self.repo.directory.appendingPathComponent($0.path).path }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+                Clipboard.copy(paths.joined(separator: "\n"))
             })
-            menu.addItem(FileAction("Copy Path") { self.repo.copyPaths(files) })
+            menu.addItem(MenuAction("Copy Path") { self.repo.copyPaths(files) })
             return menu
         }
     }
 }
 
-private final class FileAction: NSMenuItem {
-    private let performAction: () -> Void
-    init(_ title: String, enabled: Bool = true, action: @escaping () -> Void) {
-        performAction = action
-        super.init(title: title, action: #selector(run), keyEquivalent: "")
-        target = self
-        isEnabled = enabled
-    }
-
-    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    @objc private func run() { performAction() }
-}
-
 private final class FileTableView: NSTableView {
     var previewSelection: ((IndexSet) -> Void)?
     var fileMenu: ((IndexSet) -> NSMenu?)?
-    var toggleFolder: ((Int) -> Bool)?
+    var navigate: ((NSEvent.SpecialKey) -> Bool)?
+    var clickFolder: ((Int) -> Bool)?
+    var selectedPaths: () -> [String] = { [] }
 
     override func mouseDown(with event: NSEvent) {
         let index = row(at: convert(event.locationInWindow, from: nil))
-        if toggleFolder?(index) == true { return }
+        if event.modifierFlags.intersection([.command, .shift, .control]).isEmpty, clickFolder?(index) == true { return }
         super.mouseDown(with: event)
     }
 
+    @objc func copy(_ sender: Any?) {
+        let paths = selectedPaths()
+        if !paths.isEmpty { Clipboard.copy(paths.joined(separator: "\n")) }
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        item.action == #selector(copy(_:)) ? !selectedRowIndexes.isEmpty : super.validateUserInterfaceItem(item)
+    }
+
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty, let key = event.specialKey, navigate?(key) == true { return }
         if event.keyCode == 49, event.modifierFlags.intersection([.command, .option, .control]).isEmpty, selectedRowIndexes.count == 1 {
             previewSelection?(selectedRowIndexes)
         } else if (event.keyCode == 36 || event.keyCode == 76), event.modifierFlags.intersection([.command, .option, .control]).isEmpty,

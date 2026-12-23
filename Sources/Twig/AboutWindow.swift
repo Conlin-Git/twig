@@ -41,7 +41,7 @@ final class AboutWindowController {
             self.window = window
         }
         if AppDelegate.shared.quiet {
-            window?.setFrameOrigin(NSPoint(x: -12000, y: 80))
+            window?.placeQuietly()
             window?.orderBack(nil)
         } else {
             window?.makeKeyAndOrderFront(nil)
@@ -94,8 +94,7 @@ struct AboutView: View {
                     HStack(spacing: 8) {
                         Link(AppInfo.repositoryURL.absoluteString, destination: AppInfo.repositoryURL)
                         Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(AppInfo.repositoryURL.absoluteString, forType: .string)
+                            Clipboard.copy(AppInfo.repositoryURL.absoluteString)
                         } label: {
                             Image(systemName: "doc.on.doc")
                         }

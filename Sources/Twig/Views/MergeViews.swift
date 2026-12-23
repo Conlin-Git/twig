@@ -16,6 +16,7 @@ struct MergeBanner: View {
                                                : ". Continue when ready"))
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .textSelection(.enabled)
             Spacer(minLength: 8)
             Button("Abort") { Task { await repo.abortOperation() } }
                 .disabled(repo.isBusy)
@@ -183,7 +184,7 @@ struct ConflictView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 BranchGlyph(size: 12).foregroundStyle(.secondary)
-                Text(branch).lineLimit(1).truncationMode(.head)
+                Text(branch).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Text(String(change.prefix(1)).uppercased())
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.white)
@@ -196,7 +197,7 @@ struct ConflictView: View {
             HStack(spacing: 6) {
                 if let commit {
                     Avatar(name: commit.author, email: commit.email)
-                    Text(commit.subject).lineLimit(1)
+                    Text(commit.subject).lineLimit(1).textSelection(.enabled)
                     Spacer(minLength: 4)
                     Text(Formatters.commitDate(commit.date)).foregroundStyle(.secondary).font(.system(size: 12)).lineLimit(1)
                 }
@@ -223,6 +224,8 @@ struct MergeToolSheet: View {
     private var conflict: ConflictFile? { document?.file }
     @State private var choices: [Int: [ConflictSide]] = [:]
     @State private var current = 0
+    /// 点上一处 / 下一处时递增；点选冲突块不滚动，免得内容从指针下移开。
+    @State private var navigation = 0
     @State private var loadError: String?
 
     private var total: Int { conflict?.conflictCount ?? 0 }
@@ -233,7 +236,7 @@ struct MergeToolSheet: View {
             HStack(spacing: 6) {
                 Text("Merge").font(.system(size: 15, weight: .medium))
                 Image(systemName: "doc").foregroundStyle(.secondary)
-                Text(file.path).lineLimit(1).truncationMode(.head)
+                Text(file.path).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
             }
             .padding(.horizontal, 14)
@@ -251,18 +254,19 @@ struct MergeToolSheet: View {
                 MergePanesHost {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            navigablePane("theirs") { pane(theirs, side: .theirs) }
+                            pane(theirs, side: .theirs)
                             Divider()
-                            navigablePane("ours") { pane(ours, side: .ours) }
+                            pane(ours, side: .ours)
                         }
                         Divider()
-                        navigablePane("result") { resultPane(conflict) }
+                        resultPane(conflict)
                             .frame(height: 220)
                     }
                 }
             } else {
                 Text(loadError ?? "Loading…")
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
@@ -274,13 +278,13 @@ struct MergeToolSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Resolve") {
-                    guard let document else { return }
+                    guard let document, !repo.isBusy else { return }
                     let selected = choices
                     dismiss()
                     Task { await repo.resolve(file, document: document, choices: selected) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(resolvedCount != total || total == 0)
+                .disabled(resolvedCount != total || total == 0 || repo.isBusy)
             }
             .padding(12)
         }
@@ -315,11 +319,11 @@ struct MergeToolSheet: View {
             }))
             .labelsHidden()
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) { BranchGlyph(size: 11).foregroundStyle(.secondary); Text(title).lineLimit(1) }
+                HStack(spacing: 4) { BranchGlyph(size: 11).foregroundStyle(.secondary); Text(title).lineLimit(1).textSelection(.enabled) }
                 if let commit {
                     HStack(spacing: 4) {
                         Avatar(name: commit.author, email: commit.email, size: 13)
-                        Text(commit.subject).lineLimit(1)
+                        Text(commit.subject).lineLimit(1).textSelection(.enabled)
                         Spacer(minLength: 4)
                         Text(Formatters.commitDate(commit.date)).foregroundStyle(.secondary)
                     }
@@ -342,9 +346,9 @@ struct MergeToolSheet: View {
                 .padding(.horizontal, 5)
                 .background(Capsule().fill(resolvedCount == total && total > 0 ? Palette.added : Palette.removed))
             HStack(spacing: 0) {
-                Button { current = max(current - 1, 0) } label: { Image(systemName: "chevron.left").frame(width: 22, height: 18) }
+                Button { go(-1) } label: { Image(systemName: "chevron.left").frame(width: 22, height: 18) }
                 Divider().frame(height: 12)
-                Button { current = min(current + 1, max(total - 1, 0)) } label: { Image(systemName: "chevron.right").frame(width: 22, height: 18) }
+                Button { go(1) } label: { Image(systemName: "chevron.right").frame(width: 22, height: 18) }
             }
             .buttonStyle(.plain)
             .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08)))
@@ -352,30 +356,22 @@ struct MergeToolSheet: View {
         }
     }
 
-    // MARK: - 两侧与结果
-
-    private struct Line: Identifiable, Sendable {
-        let id: Int
-        let text: String
-        let conflict: Int?
-        let anchor: String?
-        var number: Int? = nil
+    private func go(_ offset: Int) {
+        current = min(max(current + offset, 0), max(total - 1, 0))
+        navigation += 1
     }
 
-    /// 一行：左侧行号栏 + 内容，背景铺满整行（与 Fork 一致）。
-    private func row(_ line: Line, background: Color, width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Text(line.number.map(String.init) ?? "")
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .trailing)
-                .padding(.trailing, 6)
-            Text(line.text.isEmpty ? " " : line.text)
-                .fixedSize()
-                .padding(.horizontal, 6)
-                .frame(minWidth: max(0, width - 40), minHeight: 17, alignment: .leading)
-                .background(background)
-        }
+    // MARK: - 两侧与结果
+
+    fileprivate struct Line: Equatable, Sendable {
+        let text: String
+        /// 所属的冲突块。
+        let conflict: Int?
+        /// 冲突块的第一行（结果面板里是选用内容的第一行）对应的序号，用于跳转。
+        let anchor: Int?
+        var number: Int? = nil
+        /// 该侧没有内容的冲突块，或尚未选择的占位，不属于文件内容。
+        var placeholder = false
     }
 
     /// 某一侧的完整文本：公共行 + 该侧的冲突块行。
@@ -385,14 +381,13 @@ struct MergeToolSheet: View {
         for segment in file.segments {
             switch segment {
             case .common(let lines):
-                for line in lines { number += 1; output.append(Line(id: output.count, text: line, conflict: nil, anchor: nil, number: number)) }
+                for line in lines { number += 1; output.append(Line(text: line, conflict: nil, anchor: nil, number: number)) }
             case .conflict(let ours, let theirs):
                 let block = side == .ours ? ours : theirs
-                let anchor = "\(side == .ours ? "ours" : "theirs")-\(index)"
-                if block.isEmpty { output.append(Line(id: output.count, text: "", conflict: index, anchor: anchor)) }
+                if block.isEmpty { output.append(Line(text: "", conflict: index, anchor: index, placeholder: true)) }
                 for (offset, line) in block.enumerated() {
                     number += 1
-                    output.append(Line(id: output.count, text: line, conflict: index, anchor: offset == 0 ? anchor : nil, number: number))
+                    output.append(Line(text: line, conflict: index, anchor: offset == 0 ? index : nil, number: number))
                 }
                 index += 1
             }
@@ -400,38 +395,11 @@ struct MergeToolSheet: View {
         return output
     }
 
-    private func navigablePane<Content: View>(_ name: String, @ViewBuilder content: @escaping () -> Content) -> some View {
-        ScrollViewReader { proxy in
-            content()
-                .onChange(of: current) { _, index in
-                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo("\(name)-\(index)", anchor: .center) }
-                }
-        }
-    }
-
     private func pane(_ all: [Line], side: ConflictSide) -> some View {
-        let tint = side == .theirs ? Color(red: 0.45, green: 0.42, blue: 0.75) : Color(red: 0.25, green: 0.52, blue: 0.62)
-        return GeometryReader { geometry in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(all) { line in
-                        let taken = line.conflict.map { choices[$0]?.contains(side) == true } ?? false
-                        row(line, background: line.conflict == nil ? Color.clear : tint.opacity(taken ? 0.8 : 0.32), width: geometry.size.width)
-                            .overlay(alignment: .leading) {
-                                if taken, line.anchor != nil {
-                                    Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)).padding(.leading, 3)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture { if let index = line.conflict { toggle(side, index) } }
-                            .id(line.anchor ?? "line-\(side)-\(line.id)")
-                    }
-                }
-                .font(.system(size: 12, design: .monospaced))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.canvas)
+        MergePane(lines: all, side: side, taken: Set(choices.filter { $0.value.contains(side) }.keys), current: current,
+                  navigation: navigation) { toggle(side, $0) }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.canvas)
     }
 
     nonisolated private static func buildPreview(_ file: ConflictFile, choices: [Int: [ConflictSide]]) async -> [Line] {
@@ -441,17 +409,17 @@ struct MergeToolSheet: View {
             if Task.isCancelled { return [] }
             switch segment {
             case .common(let lines):
-                for line in lines { number += 1; output.append(Line(id: output.count, text: line, conflict: nil, anchor: nil, number: number)) }
+                for line in lines { number += 1; output.append(Line(text: line, conflict: nil, anchor: nil, number: number)) }
             case .conflict(let ours, let theirs):
                 let sides = choices[index] ?? []
                 if sides.isEmpty {
-                    output.append(Line(id: output.count, text: "--- Merge Conflict ---", conflict: index, anchor: "result-\(index)"))
+                    output.append(Line(text: "--- Merge Conflict ---", conflict: index, anchor: index, placeholder: true))
                 } else {
                     var first = true
                     for side in sides {
                         for line in side == .ours ? ours : theirs {
                             number += 1
-                            output.append(Line(id: output.count, text: line, conflict: nil, anchor: first ? "result-\(index)" : nil, number: number))
+                            output.append(Line(text: line, conflict: nil, anchor: first ? index : nil, number: number))
                             first = false
                         }
                     }
@@ -463,23 +431,13 @@ struct MergeToolSheet: View {
     }
 
     private func resultPane(_ file: ConflictFile) -> some View {
-        GeometryReader { geometry in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(preview) { line in
-                        row(line, background: line.conflict == nil ? Color.clear : Palette.removed.opacity(0.75), width: geometry.size.width)
-                            .id(line.anchor ?? "result-line-\(line.id)")
-                    }
-                }
-                .font(.system(size: 12, design: .monospaced))
+        MergePane(lines: preview, side: nil, taken: [], current: current, navigation: navigation, toggle: nil)
+            .frame(maxWidth: .infinity)
+            .background(Palette.canvas)
+            .task(id: choices) { [choices] in
+                let lines = await Self.buildPreview(file, choices: choices)
+                if !Task.isCancelled { preview = lines }
             }
-        }
-        .frame(maxWidth: .infinity)
-        .background(Palette.canvas)
-        .task(id: choices) { [choices] in
-            let lines = await Self.buildPreview(file, choices: choices)
-            if !Task.isCancelled { preview = lines }
-        }
     }
 
     private func toggle(_ side: ConflictSide, _ index: Int) {
@@ -493,6 +451,84 @@ struct MergeToolSheet: View {
         sides.removeAll { $0 == side }
         if take { sides.append(side) }
         choices[index] = sides.isEmpty ? nil : sides
+    }
+}
+
+/// 合并工具的一个代码面板。冲突块可以点行号栏或正文选用；拖动仍是选取文字，双击选词不算点选。
+private struct MergePane: NSViewRepresentable {
+    let lines: [MergeToolSheet.Line]
+    /// nil 为下方的结果面板。
+    let side: ConflictSide?
+    let taken: Set<Int>
+    let current: Int
+    let navigation: Int
+    let toggle: ((Int) -> Void)?
+
+    final class Coordinator {
+        var lines: [MergeToolSheet.Line]?
+        var navigation = 0
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> CodePane {
+        let pane = CodePane(gutter: MergeGutter())
+        pane.text.setAccessibilityLabel(side == .theirs ? "Theirs" : side == .ours ? "Ours" : "Result")
+        return pane
+    }
+
+    func updateNSView(_ pane: CodePane, context: Context) {
+        let coordinator = context.coordinator
+        guard let gutter = pane.gutter as? MergeGutter else { return }
+        let lines = lines, taken = taken, side = side
+        gutter.lines = lines
+        gutter.taken = taken
+        gutter.toggle = toggle
+        pane.text.tint = { row in
+            guard lines.indices.contains(row), let conflict = lines[row].conflict else { return nil }
+            guard let side else { return NSColor(Palette.removed).withAlphaComponent(0.75) }
+            let tint = side == .theirs ? NSColor(srgbRed: 0.45, green: 0.42, blue: 0.75, alpha: 1) : NSColor(srgbRed: 0.25, green: 0.52, blue: 0.62, alpha: 1)
+            return tint.withAlphaComponent(taken.contains(conflict) ? 0.8 : 0.32)
+        }
+        pane.text.onClick = toggle.map { toggle in
+            { row in if lines.indices.contains(row), let conflict = lines[row].conflict { toggle(conflict) } }
+        }
+        if coordinator.lines != lines {
+            coordinator.lines = lines
+            let rows = lines.map { CodeRow(text: $0.text, style: $0.placeholder ? (side == nil ? .marker : .filler) : .code) }
+            let widest = lines.map { $0.text.replacingOccurrences(of: "\t", with: "    ").codeWidth() }.max() ?? 0
+            pane.setRows(rows, textWidth: ceil(widest) + 2, wraps: false, leading: 6, trailing: 6)
+        }
+        pane.text.needsDisplay = true
+        gutter.needsDisplay = true
+        if coordinator.navigation != navigation {
+            coordinator.navigation = navigation
+            if let row = lines.firstIndex(where: { $0.anchor == current }) { pane.centerRow(row) }
+        }
+    }
+}
+
+private final class MergeGutter: CodeGutter {
+    var lines: [MergeToolSheet.Line] = []
+    var taken: Set<Int> = []
+    var toggle: ((Int) -> Void)?
+    private static let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+    private static let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Taken")?
+        .withSymbolConfiguration(.init(pointSize: 8, weight: .bold).applying(.init(paletteColors: [.labelColor])))
+    override var width: CGFloat { 40 }
+
+    override func draw(row: Int, in rect: NSRect) {
+        guard lines.indices.contains(row) else { return }
+        let line = lines[row]
+        if let number = line.number { Self.number(number, font: Self.font, right: 34, y: rect.minY + 2) }
+        if let conflict = line.conflict, line.anchor != nil, taken.contains(conflict), let check = Self.check {
+            check.draw(in: NSRect(x: 3, y: rect.midY - check.size.height / 2, width: check.size.width, height: check.size.height),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let row = row(at: event), lines.indices.contains(row), let conflict = lines[row].conflict { toggle?(conflict) }
     }
 }
 

@@ -39,6 +39,8 @@ struct WorkspaceContentView: View {
 
 struct RepositoryContentView: View {
     @ObservedObject var repo: RepositoryModel
+    /// 正在屏幕上的弹窗。关闭通知可能晚于内容切换到达，据此判断关的是哪一个。
+    @State private var shown: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,122 +54,190 @@ struct RepositoryContentView: View {
             case .stash(let sha): StashContentsView(repo: repo, sha: sha).id(sha)
             }
         }
-        .sheet(item: $repo.sheet) { sheet in
-            switch sheet {
-            case .push: PushSheet(repo: repo)
-            case .repositoryTool(let tool): RepositoryToolsView(repo: repo, tool: tool)
-            case .tagDetails(let tag): TagDetailsView(tag: tag, directory: repo.directory)
-            case .pull: PullSheet(repo: repo)
-            case .fetch: FetchSheet(repo: repo)
-            case .pushBranch(let ref): PushSheet(repo: repo, initialBranch: ref.name)
-            case .pullFrom(let ref): PullSheet(repo: repo, preset: ref)
-            case .checkoutRemote(let ref): CheckoutRemoteSheet(repo: repo, ref: ref)
-            case .merge(let ref): MergeSheet(repo: repo, ref: ref)
-            case .mergeTool(let file): MergeToolSheet(repo: repo, file: file)
-            case .newBranch(let target): NewBranchSheet(repo: repo, target: target)
-            case .newTag(let target): NewTagSheet(repo: repo, target: target)
-            case .rebase(let target): RebaseSheet(repo: repo, target: target)
-            case .interactiveRebase(let target): InteractiveRebaseSheet(repo: repo, base: target)
-            case .editCommit(let base, let sha, let action):
-                InteractiveRebaseSheet(repo: repo, base: base, preset: (sha, action))
-            case .reset(let commit): ResetSheet(repo: repo, commit: commit)
-            case .cherryPick(let commit): CherryPickSheet(repo: repo, commit: commit, revert: false)
-            case .revert(let commit): CherryPickSheet(repo: repo, commit: commit, revert: true)
-            case .compare(let commit): CompareSheet(repo: repo, commit: commit)
-            case .compareRevisions(let target): RevisionComparisonSheet(repo: repo, target: target)
-            case .reflog: ReflogSheet(repo: repo)
-            case .fileHistory(let path, let revision, let blame):
-                FileHistorySheet(repo: repo, path: path, revision: revision, blame: blame)
-            case .renameBranch(let ref): RenameBranchSheet(repo: repo, ref: ref)
-            case .deleteBranch(let ref): DeleteBranchSheet(repo: repo, ref: ref)
-            case .deleteTag(let tag): DeleteTagSheet(repo: repo, tag: tag)
-            case .saveStash(let files): SaveStashSheet(repo: repo, files: files)
-            case .saveSnapshot: SaveStashSheet(repo: repo, files: [], snapshot: true)
-            case .leanSettings: LeanSettingsSheet(repo: repo)
-            case .applyStash(let stash): ApplyStashSheet(repo: repo, stash: stash)
-            case .renameStash(let stash): RenameStashSheet(repo: repo, stash: stash)
-            case .remote(let name): RemoteSheet(repo: repo, original: name)
-            case .ignore(let pattern): IgnoreSheet(repo: repo, initial: pattern)
-            case .newWorktree(let ref): NewWorktreeSheet(repo: repo, ref: ref)
+        .sheet(item: presented) { presented in
+            Group {
+                switch presented {
+                case .sheet(let sheet):
+                    content(sheet)
+                        .environment(\.repositoryBusy, repo.isBusy)
+                        // 弹窗开着时出错，在弹窗里提示。
+                        .modifier(FailureAlert(repo: repo))
+                case .failure(let failure): ErrorSheet(failure: failure)
+                }
             }
-        }
-        .sheet(item: $repo.failure) { failure in
-            ErrorSheet(failure: failure)
+            .onAppear { shown = presented.id }
+            .id(presented.id)
         }
     }
+
+    private enum Presented: Identifiable {
+        case sheet(RepositoryModel.Sheet), failure(RepositoryModel.Failure)
+        var id: String {
+            switch self {
+            case .sheet(let sheet): "sheet:" + sheet.id
+            case .failure(let failure): "failure:" + failure.id.uuidString
+            }
+        }
+    }
+
+    private var current: Presented? { repo.sheet.map(Presented.sheet) ?? repo.failure.map(Presented.failure) }
+
+    /// 弹窗和错误提示共用一个入口：两个 .sheet 同时出现时系统会丢掉后一个。弹窗优先，关闭后再显示错误。
+    private var presented: Binding<Presented?> {
+        Binding {
+            current
+        } set: { value in
+            guard value == nil, shown == nil || shown == current?.id else { return }
+            if repo.sheet != nil { repo.sheet = nil } else { repo.failure = nil }
+        }
+    }
+
+    @ViewBuilder private func content(_ sheet: RepositoryModel.Sheet) -> some View {
+        switch sheet {
+        case .push: PushSheet(repo: repo)
+        case .repositoryTool(let tool): RepositoryToolsView(repo: repo, tool: tool)
+        case .tagDetails(let tag): TagDetailsView(tag: tag, directory: repo.directory)
+        case .pull: PullSheet(repo: repo)
+        case .fetch: FetchSheet(repo: repo)
+        case .pushBranch(let ref): PushSheet(repo: repo, initialBranch: ref.name)
+        case .pullFrom(let ref): PullSheet(repo: repo, preset: ref)
+        case .checkoutRemote(let ref): CheckoutRemoteSheet(repo: repo, ref: ref)
+        case .merge(let ref): MergeSheet(repo: repo, ref: ref)
+        case .mergeTool(let file): MergeToolSheet(repo: repo, file: file)
+        case .newBranch(let target): NewBranchSheet(repo: repo, target: target)
+        case .newTag(let target): NewTagSheet(repo: repo, target: target)
+        case .rebase(let target): RebaseSheet(repo: repo, target: target)
+        case .interactiveRebase(let target): InteractiveRebaseSheet(repo: repo, base: target)
+        case .editCommit(let base, let sha, let action):
+            InteractiveRebaseSheet(repo: repo, base: base, preset: (sha, action))
+        case .reset(let commit): ResetSheet(repo: repo, commit: commit)
+        case .cherryPick(let commit): CherryPickSheet(repo: repo, commit: commit, revert: false)
+        case .revert(let commit): CherryPickSheet(repo: repo, commit: commit, revert: true)
+        case .compare(let commit): CompareSheet(repo: repo, commit: commit)
+        case .compareRevisions(let target): RevisionComparisonSheet(repo: repo, target: target)
+        case .reflog: ReflogSheet(repo: repo)
+        case .fileHistory(let path, let revision, let blame):
+            FileHistorySheet(repo: repo, path: path, revision: revision, blame: blame)
+        case .renameBranch(let ref): RenameBranchSheet(repo: repo, ref: ref)
+        case .deleteBranch(let ref): DeleteBranchSheet(repo: repo, ref: ref)
+        case .deleteTag(let tag): DeleteTagSheet(repo: repo, tag: tag)
+        case .saveStash(let files): SaveStashSheet(repo: repo, files: files)
+        case .saveSnapshot: SaveStashSheet(repo: repo, files: [], snapshot: true)
+        case .leanSettings: LeanSettingsSheet(repo: repo)
+        case .applyStash(let stash): ApplyStashSheet(repo: repo, stash: stash)
+        case .renameStash(let stash): RenameStashSheet(repo: repo, stash: stash)
+        case .remote(let name): RemoteSheet(repo: repo, original: name)
+        case .ignore(let pattern): IgnoreSheet(repo: repo, initial: pattern)
+        case .newWorktree(let ref): NewWorktreeSheet(repo: repo, ref: ref)
+        }
+    }
+}
+
+/// 在当前弹窗或独立窗口里直接提示错误。
+struct FailureAlert: ViewModifier {
+    @ObservedObject var repo: RepositoryModel
+
+    func body(content: Content) -> some View {
+        content.alert(repo.failure?.title ?? "", isPresented: Binding(get: { repo.failure != nil && (repo.sheet != nil || repo.isStandalone) },
+                                                                      set: { if !$0 { repo.failure = nil } }), presenting: repo.failure) { failure in
+            Button("OK", role: .cancel) {}
+            Button("Copy") { Clipboard.copy(failure.message) }
+        } message: { failure in
+            Text(failure.message)
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// 仓库正在执行操作，弹窗此时提交会丢掉输入。
+    @Entry var repositoryBusy = false
 }
 
 struct TabBarView: View {
     @ObservedObject var workspace: WorkspaceModel
     let onAdd: () -> Void
+    @State private var tabsOverflow = false
+    @State private var frames = TabFrames()
 
     var body: some View {
-        // Fork（macOS 原生窗口标签）：标签高 24、等分宽度、间隔 1，选中的是带细边框的胶囊，未选中的没有底色；
-        // 标签可横向滚动；右侧加号始终保留自己的空间。
         HStack(spacing: 5) {
             GeometryReader { geometry in
                 let count = CGFloat(max(workspace.repositories.count, 1))
                 let equalWidth = max(0, (geometry.size.width - (count - 1) * Self.spacing) / count)
                 ScrollViewReader { reader in
-                    ScrollView(.horizontal) {
+                    HorizontalOverflowScrollView(.horizontal) {
                         HStack(spacing: Self.spacing) {
                             ForEach(workspace.repositories) { repo in
-                                RepositoryTab(repo: repo, selected: repo.id == workspace.selectedID,
-                                              minWidth: equalWidth,
-                                              onSelect: { workspace.select(repo.id) },
-                                              onClose: { close(repo.id) },
-                                              onCloseOthers: { workspace.closeOthers(repo.id) })
+                                RepositoryTab(repo: repo, workspace: workspace, selected: repo.id == workspace.selectedID,
+                                              isOnly: workspace.repositories.count == 1, isLast: repo.id == workspace.repositories.last?.id,
+                                              minWidth: equalWidth)
+                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.space)) } action: {
+                                        frames.values[repo.id] = $0
+                                    }
+                                    .onDisappear { frames.values[repo.id] = nil }
                                     .id(repo.id)
                             }
                         }
                         .frame(minWidth: geometry.size.width, alignment: .leading)
                         .background(WheelHorizontalScroll())
+                        .onGeometryChange(for: Bool.self) { content in
+                            content.size.width - geometry.size.width >= 1
+                        } action: { tabsOverflow = $0 }
+                        .padding(.bottom, tabsOverflow ? Self.scrollbarHeight : 0)
                     }
-                    .scrollIndicators(.never)
                     .clipped()
                     .onChange(of: workspace.selectedID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
                 }
             }
-            .frame(height: Self.tabHeight)
-            Button(action: onAdd) {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .regular))
-                    .frame(width: 24, height: 24)
-                    .background(Circle().fill(Color.primary.opacity(0.05)))
-                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-                    .contentShape(Circle())
+            .frame(height: Self.tabHeight + (tabsOverflow ? Self.scrollbarHeight : 0))
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+            HStack(spacing: 5) {
+                if let repo = workspace.selected {
+                    HistoryOptionsMenu(repo: repo)
+                }
+                Button(action: onAdd) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .regular))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.primary.opacity(0.05)))
+                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open repository in a new tab")
+                .help("Open repository in a new tab (⌘T)")
             }
-            .buttonStyle(.plain)
             .fixedSize()
             .layoutPriority(1)
-            .accessibilityLabel("Open repository in a new tab")
-            .help("Open repository in a new tab (⌘T)")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .tabDropTarget(workspace, shape: Rectangle())
+        .coordinateSpace(.named(Self.space))
+        .tabDropTarget(workspace, shape: Rectangle(), frames: frames)
     }
 
+    private static let space = "TabBar"
     static let tabHeight: CGFloat = 24
+    private static let scrollbarHeight = NSScroller.scrollerWidth(for: .mini, scrollerStyle: .legacy)
     private static let spacing: CGFloat = 1
-
-    private func close(_ id: UUID) {
-        workspace.close(id)
-        if workspace.repositories.isEmpty { NSApp.keyWindow?.performClose(nil) }
-    }
 }
 
-/// 标签栏溢出时不显示滚动条，鼠标滚轮的纵向滚动转为横向滚动。
+/// 标签栏溢出时也支持用普通鼠标的纵向滚轮浏览。
 private struct WheelHorizontalScroll: NSViewRepresentable {
     final class Marker: NSView {
         private var monitor: Any?
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
+        func stop() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self else { return event }
@@ -193,15 +263,44 @@ private struct WheelHorizontalScroll: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Marker { Marker() }
     func updateNSView(_ view: Marker, context: Context) {}
+    static func dismantleNSView(_ view: Marker, coordinator: ()) { view.stop() }
+}
+
+/// 鼠标中键关闭标签。只在中键事件时参与命中，不影响单击、拖动、右键和悬停。
+struct MiddleClickTarget: NSViewRepresentable {
+    let action: () -> Void
+
+    final class Target: NSView {
+        var action: (() -> Void)?
+        private var pressed = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let type = NSApp.currentEvent?.type, [.otherMouseDown, .otherMouseUp, .otherMouseDragged].contains(type) else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func otherMouseDown(with event: NSEvent) { pressed = event.buttonNumber == 2 }
+        override func otherMouseUp(with event: NSEvent) {
+            defer { pressed = false }
+            if pressed, event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) { action?() }
+        }
+    }
+
+    func makeNSView(context: Context) -> Target {
+        let view = Target()
+        view.action = action
+        return view
+    }
+    func updateNSView(_ view: Target, context: Context) { view.action = action }
 }
 
 private struct RepositoryTab: View {
     @ObservedObject var repo: RepositoryModel
+    let workspace: WorkspaceModel
     let selected: Bool
+    /// 由标签栏传入，换位后右键菜单的可用状态随之更新。
+    let isOnly, isLast: Bool
     let minWidth: CGFloat
-    let onSelect: () -> Void
-    let onClose: () -> Void
-    let onCloseOthers: () -> Void
     @Environment(\.controlActiveState) private var activeState
     @State private var hovering = false
 
@@ -224,7 +323,7 @@ private struct RepositoryTab: View {
                 // Fork：关闭按钮距左缘 4 点（18 点见方），本地修改圆点中心距右缘 10 点。
                 HStack(spacing: 0) {
                     if hovering {
-                        Button(action: onClose) {
+                        Button(action: close) {
                             Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 18, height: 18)
@@ -243,20 +342,29 @@ private struct RepositoryTab: View {
                 }
                 .padding(.horizontal, 4)
             }
-            .background(Capsule().fill(background))
-            .overlay(Capsule().stroke(Color.primary.opacity(selected ? 0.18 : 0), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 5).fill(background))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(selected ? 0.15 : 0)))
             .contentShape(Rectangle())
-            .onTapGesture(perform: onSelect)
+            .onTapGesture { workspace.select(repo.id) }
             .tabDraggable(repo)
+            .overlay { MiddleClickTarget(action: close).accessibilityHidden(true) }
             .onHover { hovering = $0 }
             .help(repo.directory.path)
             .contextMenu {
-                Button("Close Tab", action: onClose)
-                Button("Close Other Tabs", action: onCloseOthers)
+                Button("Close Tab", action: close)
+                Button("Close Other Tabs") { workspace.closeOthers(repo.id) }
+                    .disabled(isOnly)
+                Button("Close Tabs to the Right") { workspace.closeToRight(of: repo.id) }
+                    .disabled(isLast)
+                Divider()
+                Button("Move Tab to New Window") { WorkspaceWindowController.moveTabOut(repo.id, from: workspace) }
+                    .disabled(isOnly)
                 Divider()
                 Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
             }
     }
+
+    private func close() { WorkspaceWindowController.closeRepository(repo.id, in: workspace) }
 }
 
 /// 工具栏中间的活动区：仓库标题 + 当前分支（下拉可切换分支），执行操作时显示进度。
@@ -287,14 +395,28 @@ struct ActivityView: View {
 private struct ActivityContent: View {
     @ObservedObject var repo: RepositoryModel
     @State private var showingActivity = false
+    @State private var hovering = false
 
     var body: some View {
         VStack(spacing: 1) {
             if let activity = repo.activity {
                 HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
+                    // 远程操作进行中时，指针移到活动区把转圈换成同样大小的取消按钮。
+                    ZStack {
+                        let cancellable = repo.canCancelActivity && hovering
+                        ProgressView().controlSize(.small).opacity(cancellable ? 0 : 1)
+                        if cancellable {
+                            Button { repo.cancelActivity() } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.secondary).contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Cancel (⌘.)")
+                            .accessibilityLabel("Cancel")
+                        }
+                    }
                     Text(activity).font(.system(size: 13, weight: .medium))
                 }
+                .contextMenu { Button("Cancel") { repo.cancelActivity() }.disabled(!repo.canCancelActivity) }
             } else {
                 Text(repo.info.title)
                     .font(.system(size: 13, weight: .semibold))
@@ -326,6 +448,8 @@ private struct ActivityContent: View {
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .overlay(alignment: .bottomLeading) {
             Button { showingActivity.toggle() } label: {
                 Canvas { context, size in

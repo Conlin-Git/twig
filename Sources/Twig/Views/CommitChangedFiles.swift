@@ -33,10 +33,13 @@ struct CommitChangedFiles: View {
         let layout: Layout
         let query: String
         let sort: [KeyPathComparator<FileChange>]
+        let collapsed: Set<String>
     }
+    /// 过滤时收起的文件夹，与平时的展开状态分开；改变过滤词后重新展开。
+    @State private var collapsedMatches: Set<String> = []
 
     private var request: Request {
-        Request(sha: detail.commit.sha, layout: layout, query: filter, sort: sortOrder)
+        Request(sha: detail.commit.sha, layout: layout, query: filter, sort: sortOrder, collapsed: filter.isEmpty ? [] : collapsedMatches)
     }
 
     private var selection: FileChange? { detail.files.first { $0.id == repo.selectedCommitFileID } }
@@ -93,6 +96,7 @@ struct CommitChangedFiles: View {
                 }
         }
         .background(Palette.chrome)
+        .onChange(of: filter) { _, _ in collapsedMatches = [] }
         .task(id: request) {
             let key = request
             guard key.layout != .tree || !key.query.isEmpty else { prepared = nil; return }
@@ -102,7 +106,8 @@ struct CommitChangedFiles: View {
                     let files = FileTree.matchingFiles(files, query: key.query)
                     return ([], files.sorted(using: key.sort))
                 }
-                return (FileTree.displayRows(files, matching: key.query, flat: key.layout == .list), [])
+                let rows = FileTree.displayRows(files, matching: key.query, flat: key.layout == .list)
+                return (FileTree.visibleRows(rows, collapsed: key.collapsed), [])
             }
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             if !Task.isCancelled { prepared = (key, result.0, result.1) }
@@ -116,7 +121,8 @@ struct CommitChangedFiles: View {
     }
 
     @ViewBuilder private var fileList: some View {
-        let result = prepared?.request == request ? prepared : nil
+        // 新结果算好之前继续显示上一次的，不回到空列表，避免闪烁和滚动位置复位。
+        let result = prepared
         if layout == .combined {
             Table(result?.files ?? [], selection: $repo.selectedCommitFileID, sortOrder: $sortOrder) {
                 TableColumn("Name", value: \.fileName) { file in
@@ -133,59 +139,73 @@ struct CommitChangedFiles: View {
                 .width(min: 60, ideal: 80)
             }
             .contextMenu(forSelectionType: String.self) { ids in
-                if ids.count == 1, let file = detail.files.first(where: { ids.contains($0.id) }) { historyMenu(file) }
+                if ids.count == 1, let file = detail.files.first(where: { ids.contains($0.id) }) { fileMenu(file) }
             }
+            .copyable { selection?.path }
             .tableStyle(.inset(alternatesRowBackgrounds: false))
             .scrollContentBackground(.hidden)
             .background(Palette.files)
         } else {
-            let rows = layout == .tree && filter.isEmpty ? detail.rows : result?.rows ?? []
+            let rows = layout == .tree && filter.isEmpty ? detail.rows : result.flatMap { $0.request.layout == .combined ? nil : $0.rows } ?? detail.rows
             List(selection: $repo.selectedCommitFileID) {
                 ForEach(rows) { row in
                     FileTreeRowView(row: row, collapsed: collapsed(row), showFileIcon: true) {
-                        if case .folder(let path) = row.kind, filter.isEmpty { repo.toggleCommitFolder(path) }
+                        guard case .folder(let path) = row.kind else { return }
+                        if filter.isEmpty { repo.toggleCommitFolder(path) }
+                        else { collapsedMatches.formSymmetricDifference([path]) }
                     }
                     .tag(row.id).listRowSeparator(.hidden)
-                    .contextMenu { if case .file(let file) = row.kind { historyMenu(file) } }
+                    // 方向键跳过文件夹，右侧 diff 不会闪成空白。
+                    .selectionDisabled(!row.isFile)
+                    .contextMenu {
+                        switch row.kind {
+                        case .file(let file): fileMenu(file)
+                        case .folder(let path): CopyPathButtons(paths: [path], directory: repo.directory)
+                        }
+                    }
                 }
             }
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .background(Palette.files)
             .environment(\.defaultMinListRowHeight, 21)
+            .copyable { selection?.path }
+            // 换提交后从头显示。
+            .id(detail.commit.sha)
         }
     }
 
-    @ViewBuilder private func historyMenu(_ file: FileChange) -> some View {
+    @ViewBuilder private func fileMenu(_ file: FileChange) -> some View {
+        // 工作区里可能已经没有这个版本的文件。
+        let url = repo.directory.appendingPathComponent(file.path)
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        Button("Open") { NSWorkspace.shared.open(url) }.disabled(!exists)
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }.disabled(!exists)
+        Divider()
         Button("File History…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: false) }
         Button("Blame / Timeline…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: true) }
             .disabled(file.kind == .deleted)
+        Divider()
+        CopyPathButtons(paths: [file.path], directory: repo.directory)
     }
 
     private func collapsed(_ row: FileTreeRow) -> Bool {
-        if case .folder(let path) = row.kind, filter.isEmpty { return repo.collapsedCommitFolders.contains(path) }
-        return false
+        guard case .folder(let path) = row.kind else { return false }
+        return filter.isEmpty ? repo.collapsedCommitFolders.contains(path) : collapsedMatches.contains(path)
     }
 }
 
 struct FileDiffQuickLook: View {
     let source: FileDiffSource
     @Environment(\.dismiss) private var dismiss
-    @State private var lines: [DiffLine]?
 
     var body: some View {
         VStack(spacing: 0) {
-            if let lines {
-                DiffView(lines: lines, source: source, toolbarFile: source.file, forceSplit: true)
-            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            DiffView(source: source, toolbarFile: source.file, forceSplit: true, onSpace: { dismiss() })
             Divider()
             HStack { Spacer(); Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }.padding(8)
         }
         .frame(minWidth: 620, idealWidth: 760, minHeight: 320, idealHeight: 460)
         .onKeyPress(.space) { dismiss(); return .handled }
-        .task(id: source) {
-            let result = await source.preview()
-            if !Task.isCancelled { lines = result }
-        }
     }
 }

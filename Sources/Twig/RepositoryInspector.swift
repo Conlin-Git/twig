@@ -18,7 +18,7 @@ final class RepositoryInspector: NSWindowController, NSWindowDelegate {
         let controller = windows[key] ?? RepositoryInspector(key: key, repo: repo)
         windows[key] = controller
         if AppDelegate.shared.quiet {
-            controller.window?.setFrameOrigin(NSPoint(x: -12000, y: 80))
+            controller.window?.placeQuietly()
             controller.window?.orderBack(nil)
         } else {
             controller.showWindow(nil)

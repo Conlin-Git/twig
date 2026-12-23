@@ -8,6 +8,12 @@ struct RepositoryActivity: Identifiable {
     var finished: Date?
     var output = ""
     var failed = false
+    var cancelled = false
+
+    var state: String {
+        guard finished != nil else { return "In progress" }
+        return cancelled ? "Cancelled" : failed ? "Failed" : "Completed"
+    }
 }
 
 struct RepositoryActivityView: View {
@@ -42,11 +48,16 @@ struct RepositoryActivityView: View {
                             }
                             Text(row.started, style: .time)
                         }
-                        Text(row.finished == nil ? "In progress" : row.failed ? "Failed" : "Completed")
+                        Text(row.state)
                             .font(.system(size: 11))
                     }
                     .font(.system(size: 12))
                     .tag(row.id)
+                    .contextMenu {
+                        if row.finished == nil, !row.background {
+                            Button("Cancel") { repo.cancelActivity() }.disabled(!repo.canCancelActivity)
+                        }
+                    }
                 }
                 .listStyle(.inset)
                 .overlay { if activities.isEmpty { Text("No Activities").foregroundStyle(.secondary) } }
@@ -62,7 +73,7 @@ struct RepositoryActivityView: View {
                     }
                     .padding(.horizontal, 8).frame(height: 28)
                     Divider()
-                    ScrollView([.horizontal, .vertical]) {
+                    HorizontalOverflowScrollView([.horizontal, .vertical]) {
                         Text(verbatim: selected.output)
                             .font(.system(size: 12, design: .monospaced))
                             .textSelection(.enabled).padding(6)

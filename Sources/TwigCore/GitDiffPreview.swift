@@ -5,12 +5,12 @@ extension Git {
     /// 仅预览可以提前停止，补丁导出与写操作使用完整输出。
     public static func diffPreview(_ arguments: [String], in directory: URL,
                                    allowedStatus: Set<Int32> = [0]) async throws -> [DiffLine] {
-        let request = PreviewRequest()
+        let request = GitCancellation()
         return try await withTaskCancellationHandler {
             let lines: [DiffLine] = try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     continuation.resume(with: Result {
-                        try request.read(arguments, in: directory, allowedStatus: allowedStatus)
+                        try request.readPreview(arguments, in: directory, allowedStatus: allowedStatus)
                     })
                 }
             }
@@ -22,40 +22,24 @@ extension Git {
     }
 }
 
-private final class PreviewRequest: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    private var child: Process?
-
-    func cancel() {
-        lock.withLock {
-            cancelled = true
-            if let child, child.isRunning { child.terminate() }
-        }
-    }
-
-    private func checkCancellation() throws {
-        if lock.withLock({ cancelled }) { throw CancellationError() }
-    }
-
-    func read(_ arguments: [String], in directory: URL, allowedStatus: Set<Int32>) throws -> [DiffLine] {
+private extension GitCancellation {
+    func readPreview(_ arguments: [String], in directory: URL, allowedStatus: Set<Int32>) throws -> [DiffLine] {
         try checkCancellation()
         let process = Git.configuredProcess(arguments, in: directory, readOnly: true)
         let output = Pipe(), error = Pipe()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = error
-        try process.run()
+        try launch(process)
         defer {
-            lock.withLock { child = nil }
             try? output.fileHandleForReading.close()
             try? error.fileHandleForReading.close()
             if process.isRunning { process.terminate() }
             process.waitUntilExit()
         }
-        lock.withLock { child = process }
         var parser = DiffPreviewParser()
         var diagnostics = Data()
+        var receivedOutput = false
         var buffer = [UInt8](repeating: 0, count: 32 * 1024)
         var sources = [output, error].map { pollfd(fd: $0.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0) }
         // 同时读取两个管道。即使 Git 启动的工具还持有写端，取消时也不用等到 EOF。
@@ -74,6 +58,7 @@ private final class PreviewRequest: @unchecked Sendable {
                 } else if length == 0 {
                     sources[i].fd = -1
                 } else if i == 0 {
+                    receivedOutput = true
                     buffer.withUnsafeBufferPointer { parser.consume(UnsafeBufferPointer(rebasing: $0.prefix(length))) }
                 } else {
                     diagnostics.append(contentsOf: buffer.prefix(min(length, 16 * 1024 - diagnostics.count)))
@@ -84,8 +69,10 @@ private final class PreviewRequest: @unchecked Sendable {
         if !parser.truncated {
             process.waitUntilExit()
             try checkCancellation()
-            guard allowedStatus.contains(process.terminationStatus) else {
-                throw GitError(command: arguments.first ?? "", status: process.terminationStatus,
+            // --no-index also returns 1 when the source file disappeared. A real difference emits stdout.
+            let unreadable = process.terminationStatus == 1 && !receivedOutput && !diagnostics.isEmpty
+            guard allowedStatus.contains(process.terminationStatus), !unreadable else {
+                throw GitError(command: Git.subcommand(arguments).first ?? "", status: process.terminationStatus,
                                output: String(decoding: diagnostics, as: UTF8.self))
             }
         }
@@ -142,8 +129,8 @@ public struct FileDiffSource: Equatable, Sendable {
         try await Git.diffPreview(arguments(.init(context: 0)), in: directory, allowedStatus: allowedStatus)
     }
 
-    public func preview(options: DiffDisplayOptions = .init()) async -> [DiffLine] {
-        (try? await Git.diffPreview(arguments(options), in: directory, allowedStatus: allowedStatus)) ?? []
+    public func preview(options: DiffDisplayOptions = .init()) async throws -> [DiffLine] {
+        try await Git.diffPreview(arguments(options), in: directory, allowedStatus: allowedStatus)
     }
 
     public func defaultContext() async -> Int {

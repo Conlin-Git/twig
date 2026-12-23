@@ -66,6 +66,11 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
     fileprivate private(set) var current: UUID
     // An additional window can show the same workspace without replacing the first window’s saved tabs.
     private var writesToCatalog = false
+    /// 窗口里的标签是否来自已存工作区（或该工作区本来为空）。只打开了临时仓库的窗口为 false：
+    /// 它的标签不写回，避免冷启动打开单个仓库时覆盖原来的标签列表。
+    private var showsSavedTabs: Bool
+    /// 这次没能打开、但不能确定已被删除的路径（磁盘未挂载、没有访问权限、git 暂时不可用等），保存时留在工作区里。
+    private var unopenedPaths: [String] = []
     private var localCopies: [UUID: NamedWorkspace] = [:]
     private var hasOpenedTabs = false
     private var tabObserver: AnyCancellable?
@@ -82,12 +87,13 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
         self.window = window
         self.model = model
         current = catalog.entries[0].id
+        showsSavedTabs = catalog.entries[0].paths.isEmpty
         super.init(itemIdentifier: identifier)
         paletteLabel = "Workspaces"
         toolTip = "Switch workspace"
         image = Self.workspaceImage
         showsIndicator = false
-        writesToCatalog = !catalog.windows.allObjects.contains { $0.current == current && $0.writesToCatalog }
+        writesToCatalog = showsSavedTabs && !hasOtherWriter(for: current)
         catalog.windows.add(self)
         catalog.objectWillChange.send()
         tabObserver = model.$repositories.combineLatest(model.$selectedID).sink { [weak self] repos, selected in
@@ -129,13 +135,45 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
         if let model { saveTabs(model.repositories, selectedID: model.selectedID) }
         catalog.windows.remove(self)
         tabObserver?.cancel()
+        handOffWriting()
         catalog.objectWillChange.send()
+    }
+
+    private func hasOtherWriter(for id: UUID) -> Bool {
+        catalog.windows.allObjects.contains { $0 !== self && $0.current == id && $0.writesToCatalog }
+    }
+
+    /// 负责写入的窗口关闭或切走后，由显示同一工作区的另一个窗口接着保存。只打开了临时仓库的窗口不接手。
+    private func handOffWriting() {
+        guard writesToCatalog else { return }
+        writesToCatalog = false
+        let next = catalog.windows.allObjects.first { $0 !== self && $0.current == current && $0.showsSavedTabs && !$0.switching }
+        next?.takeOverWriting()
+    }
+
+    /// 本窗口的标签都移到了 target：工作区跟着标签走，由 target 继续保存。
+    func handOffWriting(to target: WorkspaceSwitcher) {
+        guard writesToCatalog, model?.repositories.isEmpty == true, target !== self, target.current == current, !target.switching else { return }
+        writesToCatalog = false
+        target.unopenedPaths += unopenedPaths
+        target.takeOverWriting()
+    }
+
+    private func takeOverWriting() {
+        guard let model else { return }
+        writesToCatalog = true
+        showsSavedTabs = true
+        localCopies[current] = nil
+        saveTabs(model.repositories, selectedID: model.selectedID)
     }
 
     private func saveTabs(_ repos: [RepositoryModel], selectedID: UUID?) {
         // An untouched Repository Manager window has not loaded the saved Home tabs yet.
         guard hasOpenedTabs, var entry = catalog.entries.first(where: { $0.id == current }) else { return }
-        entry.paths = repos.map(\.directory.path)
+        let open = repos.map(\.directory.path)
+        // 之后又打开过的仓库按普通标签处理，关掉就不再保留。
+        unopenedPaths.removeAll(where: open.contains)
+        entry.paths = open + unopenedPaths
         entry.selection = repos.first(where: { $0.id == selectedID })?.directory.path
         if writesToCatalog {
             catalog.save(current, paths: entry.paths, selected: entry.selection)
@@ -163,7 +201,7 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
             let item = parent.addItem(withTitle: parts.last ?? entry.name, action: #selector(choose(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = entry.id
-            item.state = entry.id == current ? .on : .off
+            item.state = entry.id == current && showsSavedTabs ? .on : .off
             item.isEnabled = !switching && model?.repositories.contains(where: \.isBusy) == false
         }
         menu.addItem(.separator())
@@ -171,33 +209,100 @@ final class WorkspaceSwitcher: NSMenuToolbarItem, NSMenuDelegate {
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID, !switching,
-              let model, !model.repositories.contains(where: \.isBusy),
-              let shared = catalog.entries.first(where: { $0.id == id }) else { return }
-        let dest = localCopies[id] ?? shared
-        guard id != current || (!hasOpenedTabs && !dest.paths.isEmpty) else { return }
+        if let id = sender.representedObject as? UUID { load(id) }
+    }
+
+    /// 启动或重新打开应用时恢复默认工作区。没有可恢复的标签时返回 false。
+    func restoreDefault() -> Bool {
+        guard !showsSavedTabs, !hasOpenedTabs, !hasOtherWriter(for: current) else { return false }
+        return load(current, restoring: true)
+    }
+
+    /// restoring：启动时的自动恢复。恢复完成前用户已经打开了别的仓库时，两者合并，不丢下任何一边。
+    @discardableResult
+    private func load(_ id: UUID, restoring: Bool = false) -> Bool {
+        guard !switching, let model, !model.repositories.contains(where: \.isBusy),
+              let shared = catalog.entries.first(where: { $0.id == id }) else { return false }
+        // 临时窗口再次选择当前工作区时载入已存的标签，而不是自己的临时副本。
+        let local = id == current && !showsSavedTabs ? nil : localCopies[id]
+        let dest = local ?? shared
+        guard id != current || !showsSavedTabs || (!hasOpenedTabs && !dest.paths.isEmpty) else { return false }
         switching = true
         let tabs = model.repositories.map(\.id)
         restoreTask = Task { [weak self] in
+            let results = await RepositoryInfo.resolvePaths(dest.paths)
             guard let self else { return }
             defer { switching = false }
-            do {
-                let infos = try await RepositoryInfo.resolvePaths(dest.paths).map { try $0.get() }
-                guard !Task.isCancelled, tabs == model.repositories.map(\.id),
-                      !model.repositories.contains(where: \.isBusy), catalog.entries.contains(where: { $0.id == id }) else { return }
-                saveTabs(model.repositories, selectedID: model.selectedID)
-                writesToCatalog = localCopies[id] == nil && !catalog.windows.allObjects.contains {
-                    $0 !== self && $0.current == id && $0.writesToCatalog
+            let opened = model.repositories.map(\.id), merging = restoring && opened != tabs
+            guard !Task.isCancelled, merging || (tabs == opened && !model.repositories.contains(where: \.isBusy)),
+                  catalog.entries.contains(where: { $0.id == id }) else { return }
+            // 打不开的目录跳过，其余仓库照常打开。
+            var infos: [RepositoryInfo] = [], skipped: [String] = [], selection = dest.selection
+            for (path, result) in zip(dest.paths, results) {
+                switch result {
+                case .success(let info):
+                    infos.append(info)
+                    if path == dest.selection { selection = info.root.path }
+                case .failure: skipped.append(path)
                 }
-                current = id
-                label = catalog.entries.first(where: { $0.id == id })?.name.components(separatedBy: "/").last ?? dest.name
-                hasOpenedTabs = true
-                model.replace(with: infos, selectedPath: dest.selection)
-                catalog.objectWillChange.send()
-            } catch {
-                if !Task.isCancelled, let window { await NSAlert(error: error).beginSheetModal(for: window) }
             }
+            if id != current {
+                saveTabs(model.repositories, selectedID: model.selectedID)
+                handOffWriting()
+            }
+            writesToCatalog = local == nil && !hasOtherWriter(for: id)
+            showsSavedTabs = local == nil
+            if local == nil { localCopies[id] = nil }
+            let removed = skipped.filter(Self.wasDeleted)
+            unopenedPaths = skipped.filter { !removed.contains($0) }
+            current = id
+            label = catalog.entries.first(where: { $0.id == id })?.name.components(separatedBy: "/").last ?? dest.name
+            hasOpenedTabs = true
+            if merging {
+                // 已存的标签排在前面，保持用户正在看的标签。
+                model.add(infos, selectFirst: false)
+                let roots = infos.map(\.root)
+                for tab in model.repositories where opened.contains(tab.id) && !roots.contains(tab.info.root) {
+                    model.moveRepository(id: tab.id, to: model.repositories.count)
+                }
+                var seen = Set<URL>()
+                model.orderNewTabs(roots.filter { seen.insert($0).inserted })
+            } else {
+                model.replace(with: infos, selectedPath: selection)
+            }
+            saveTabs(model.repositories, selectedID: model.selectedID)
+            catalog.objectWillChange.send()
+            if !skipped.isEmpty { report(kept: unopenedPaths, removed: removed) }
         }
+        return true
+    }
+
+    /// 确实已被删除或移走：最近一级仍存在的目录可以读取，里面有别的内容，但没有它。
+    /// 磁盘没挂载（挂载点不存在或是空目录）、没有访问权限或 git 暂时不可用时，仓库只是现在打不开。
+    static func wasDeleted(_ path: String) -> Bool {
+        var missing = path
+        while true {
+            var info = stat()
+            guard lstat(missing, &info) != 0, errno == ENOENT else { return false }
+            let parent = (missing as NSString).deletingLastPathComponent
+            guard parent != "/Volumes", parent != "/", !parent.isEmpty else { return false }
+            if lstat(parent, &info) == 0 {
+                guard let siblings = try? FileManager.default.contentsOfDirectory(atPath: parent), !siblings.isEmpty else { return false }
+                return !siblings.contains((missing as NSString).lastPathComponent)
+            }
+            missing = parent
+        }
+    }
+
+    private func report(kept: [String], removed: [String]) {
+        guard let window, window.isVisible, !AppDelegate.shared.quiet else { return }
+        let alert = NSAlert(), count = kept.count + removed.count
+        alert.messageText = count == 1 ? "1 repository could not be opened" : "\(count) repositories could not be opened"
+        var parts: [String] = []
+        if !kept.isEmpty { parts.append("Unavailable right now, kept in this workspace:\n" + kept.joined(separator: "\n")) }
+        if !removed.isEmpty { parts.append("No longer on disk, removed from this workspace:\n" + removed.joined(separator: "\n")) }
+        alert.informativeText = parts.joined(separator: "\n\n")
+        alert.beginSheetModal(for: window)
     }
 
     @objc private func configure() {

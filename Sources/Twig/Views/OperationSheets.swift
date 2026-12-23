@@ -89,7 +89,7 @@ struct NewBranchSheet: View {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Create branch at") { targetLabel(target, repo: repo) }
                 FieldRow(label: "Branch name") {
-                    TextField("", text: $name, prompt: Text("Enter Branch Name")).textFieldStyle(.roundedBorder)
+                    TextField("", text: $name, prompt: Text("Enter Branch Name")).textFieldStyle(.roundedBorder).focusedOnAppear()
                 }
                 GridRow {
                     Color.clear.frame(width: 1, height: 1)
@@ -104,7 +104,13 @@ struct NewBranchSheet: View {
 struct RenameBranchSheet: View {
     @ObservedObject var repo: RepositoryModel
     let ref: BranchRef
-    @State private var name = ""
+    @State private var name: String
+
+    init(repo: RepositoryModel, ref: BranchRef) {
+        self.repo = repo
+        self.ref = ref
+        _name = State(initialValue: ref.name)
+    }
 
     private var error: String? {
         let value = trimmed(name)
@@ -121,11 +127,10 @@ struct RenameBranchSheet: View {
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Branch") { branchLabel(ref.name) }
-                FieldRow(label: "New name") { TextField("", text: $name).textFieldStyle(.roundedBorder) }
+                FieldRow(label: "New name") { TextField("", text: $name).textFieldStyle(.roundedBorder).focusedOnAppear() }
             }
             ValidationText(message: error)
         }
-        .onAppear { name = ref.name }
     }
 }
 
@@ -137,7 +142,7 @@ struct DeleteBranchSheet: View {
     var body: some View {
         let upstream = repo.upstreamRemote(of: ref)
         SheetFrame(title: "Delete Branch", subtitle: "Delete local branch from your repository", actionTitle: "Delete",
-                   actionDisabled: ref.isHead) {
+                   actionDisabled: ref.isHead, isDestructive: true) {
             let remote = alsoRemote && upstream != nil
             Task { await repo.deleteBranch(ref, alsoRemote: remote) }
         } content: {
@@ -185,7 +190,7 @@ struct NewTagSheet: View {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Create tag at") { targetLabel(target, repo: repo) }
                 FieldRow(label: "Tag name") {
-                    TextField("", text: $name, prompt: Text("Enter Tag Name")).textFieldStyle(.roundedBorder)
+                    TextField("", text: $name, prompt: Text("Enter Tag Name")).textFieldStyle(.roundedBorder).focusedOnAppear()
                 }
                 GridRow(alignment: .top) {
                     Text("Message:").gridColumnAlignment(.trailing)
@@ -215,7 +220,8 @@ struct DeleteTagSheet: View {
     @State private var fromRemotes = false
 
     var body: some View {
-        SheetFrame(title: "Delete Tag", subtitle: "Delete tag from your repository", actionTitle: "Delete Tag", actionDisabled: false) {
+        SheetFrame(title: "Delete Tag", subtitle: "Delete tag from your repository", actionTitle: "Delete Tag", actionDisabled: false,
+                   isDestructive: true) {
             let remote = fromRemotes
             Task { await repo.deleteTag(tag, fromRemotes: remote) }
         } content: {
@@ -264,12 +270,18 @@ struct RebaseSheet: View {
 struct ResetSheet: View {
     @ObservedObject var repo: RepositoryModel
     let commit: Commit
-    @State private var mode = ResetMode.mixed
+    @State var mode = ResetMode.mixed
 
     var body: some View {
         SheetFrame(title: "Reset Current Branch to Revision",
                    subtitle: "Move the '\(repo.headBranch ?? "HEAD")' branch head to the selected revision",
-                   actionTitle: "Reset", actionDisabled: false) {
+                   actionTitle: "Reset", actionDisabled: false, isDestructive: mode == .hard, confirmation: mode == .hard ? {
+                       // 确认期间切换了分支时，重置的就不是刚才确认的那个了。
+                       let head = repo.headTarget
+                       let confirmed = await repo.confirm("Reset '\(repo.headBranch ?? "HEAD")' to \(commit.shortSHA) and discard all local changes?",
+                                                          "Uncommitted changes in tracked files cannot be recovered.", "Reset Hard", destructive: true)
+                       return confirmed && repo.headTarget == head
+                   } : nil) {
             let selected = mode
             Task { await repo.reset(to: commit, mode: selected) }
         } content: {
@@ -285,6 +297,7 @@ struct ResetSheet: View {
                     .labelsHidden()
                 }
             }
+            if mode == .hard { RiskNote(text: "Uncommitted changes in tracked files will be permanently lost.") }
         }
     }
 }
@@ -394,6 +407,7 @@ struct InteractiveRebaseSheet: View {
     @State private var updateRefs = false
     @State private var loading = true
     @State private var loadError: String?
+    @Environment(\.repositoryBusy) private var busy
     @Environment(\.dismiss) private var dismiss
 
     private var validation: String? { loading ? nil : InteractiveRebase.validate(items.reversed()) }
@@ -437,7 +451,7 @@ struct InteractiveRebaseSheet: View {
             .frame(minHeight: 220)
             .overlay {
                 if loading { ProgressView() }
-                else if let loadError { Text(loadError).foregroundStyle(.secondary) }
+                else if let loadError { Text(loadError).foregroundStyle(.secondary).textSelection(.enabled).padding() }
                 else if items.isEmpty { Text("No commits to rebase").foregroundStyle(.secondary) }
             }
             if let index = items.firstIndex(where: { $0.id == selection }), items[index].action == .reword {
@@ -467,7 +481,7 @@ struct InteractiveRebaseSheet: View {
                     Task { await repo.interactiveRebase(todo, plan: plan, updateRefs: update) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(loading || items.isEmpty || validation != nil)
+                .disabled(loading || items.isEmpty || validation != nil || busy)
             }
             .padding(12)
         }
@@ -531,7 +545,6 @@ struct CompareSheet: View {
     @State private var files: [FileChange] = []
     @State private var rows: [FileTreeRow] = []
     @State private var selection: String?
-    @State private var preview: (source: FileDiffSource, lines: [DiffLine])?
     @State private var loading = true
     @Environment(\.dismiss) private var dismiss
 
@@ -548,16 +561,20 @@ struct CompareSheet: View {
             HSplitView {
                 List(selection: $selection) {
                     ForEach(rows) { row in
-                        FileTreeRowView(row: row).tag(row.id).listRowSeparator(.hidden)
+                        FileTreeRowView(row: row).tag(row.id).listRowSeparator(.hidden).selectionDisabled(!row.isFile)
                     }
                 }
                 .listStyle(.plain)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let file = files.first(where: { ids.contains($0.id) }) { CopyPathButtons(paths: [file.path], directory: repo.directory) }
+                }
+                .copyable { files.first { $0.id == selection }?.path }
                 .frame(minWidth: 220, idealWidth: 280)
                 VStack(spacing: 0) {
-                    DiffHeader(file: files.first { $0.id == selection })
+                    let file = files.first { $0.id == selection }
+                    DiffHeader(file: file, directory: repo.directory)
                     Divider()
-                    let current = preview.flatMap { $0.source.file.id == selection && $0.source.scope == .compare(commit.sha) ? $0 : nil }
-                    DiffView(lines: current?.lines ?? [], source: current?.source, placeholder: loading ? "Loading…" : files.isEmpty ? "No changes" : "Select a file")
+                    DiffView(source: file.map { FileDiffSource($0, scope: .compare(commit.sha), in: repo.directory) }, placeholder: loading ? "Loading…" : files.isEmpty ? "No changes" : "Select a file")
                         .id(selection)
                 }
                 .frame(minWidth: 420)
@@ -570,18 +587,13 @@ struct CompareSheet: View {
             .padding(12)
         }
         .frame(width: 960, height: 620)
+        .onExitCommand { dismiss() }
         .task {
             let changes = await repo.compareFiles(commit)
             rows = await Task.detached { FileTree.rows(for: changes) }.value
             files = changes
             selection = files.first?.id
             loading = false
-        }
-        .task(id: selection) {
-            guard let file = files.first(where: { $0.id == selection }) else { preview = nil; return }
-            let source = FileDiffSource(file, scope: .compare(commit.sha), in: repo.directory)
-            let lines = await source.preview()
-            if !Task.isCancelled { preview = (source, lines) }
         }
     }
 }
@@ -611,7 +623,7 @@ struct SaveStashSheet: View {
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
                 FieldRow(label: "Message") {
-                    TextField("", text: $message, prompt: Text("Stash message (optional)")).textFieldStyle(.roundedBorder)
+                    TextField("", text: $message, prompt: Text("Stash message (optional)")).textFieldStyle(.roundedBorder).focusedOnAppear()
                 }
                 GridRow {
                     Color.clear.frame(width: 1, height: 1)
@@ -680,7 +692,13 @@ struct ApplyStashSheet: View {
 struct RenameStashSheet: View {
     @ObservedObject var repo: RepositoryModel
     let stash: StashEntry
-    @State private var message = ""
+    @State private var message: String
+
+    init(repo: RepositoryModel, stash: StashEntry) {
+        self.repo = repo
+        self.stash = stash
+        _message = State(initialValue: stash.title)
+    }
 
     var body: some View {
         SheetFrame(title: "Rename Stash", subtitle: "Change the stash message", actionTitle: "Rename",
@@ -689,10 +707,9 @@ struct RenameStashSheet: View {
             Task { await repo.renameStash(stash, to: text) }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                FieldRow(label: "Message") { TextField("", text: $message).textFieldStyle(.roundedBorder) }
+                FieldRow(label: "Message") { TextField("", text: $message).textFieldStyle(.roundedBorder).focusedOnAppear() }
             }
         }
-        .onAppear { message = stash.title }
     }
 }
 
@@ -721,7 +738,7 @@ struct RemoteSheet: View {
             Task { await repo.saveRemote(original: original, name: newName, url: newURL) }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                FieldRow(label: "Name") { TextField("", text: $name, prompt: Text("origin")).textFieldStyle(.roundedBorder) }
+                FieldRow(label: "Name") { TextField("", text: $name, prompt: Text("origin")).textFieldStyle(.roundedBorder).focusedOnAppear() }
                 FieldRow(label: "URL") { TextField("", text: $url, prompt: Text("Remote URL")).textFieldStyle(.roundedBorder) }
             }
             ValidationText(message: error)
@@ -739,7 +756,13 @@ struct RemoteSheet: View {
 struct IgnoreSheet: View {
     @ObservedObject var repo: RepositoryModel
     let initial: String
-    @State private var pattern = ""
+    @State private var pattern: String
+
+    init(repo: RepositoryModel, initial: String) {
+        self.repo = repo
+        self.initial = initial
+        _pattern = State(initialValue: initial)
+    }
 
     var body: some View {
         SheetFrame(title: "Ignore", subtitle: "Add a pattern to .gitignore", actionTitle: "Ignore",
@@ -748,10 +771,9 @@ struct IgnoreSheet: View {
             Task { await repo.ignore(value) }
         } content: {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                FieldRow(label: "Pattern") { TextField("", text: $pattern).textFieldStyle(.roundedBorder) }
+                FieldRow(label: "Pattern") { TextField("", text: $pattern).textFieldStyle(.roundedBorder).focusedOnAppear() }
             }
         }
-        .onAppear { pattern = initial }
     }
 }
 
@@ -815,13 +837,14 @@ struct NewWorktreeSheet: View {
                         .labelsHidden()
                     }
                     FieldRow(label: "Branch name") {
-                        TextField("", text: $newBranch, prompt: Text("Enter Branch Name")).textFieldStyle(.roundedBorder)
+                        TextField("", text: $newBranch, prompt: Text("Enter Branch Name")).textFieldStyle(.roundedBorder).focusedOnAppear()
                     }
                 }
                 FieldRow(label: "Location") {
                     HStack(spacing: 4) {
-                        TextField("", text: Binding(get: { path }, set: { path = $0; pathEdited = true }))
+                        let location = TextField("", text: Binding(get: { path }, set: { path = $0; pathEdited = true }))
                             .textFieldStyle(.roundedBorder)
+                        if ref == nil { location } else { location.focusedOnAppear() }
                         Button { choose() } label: { Image(systemName: "folder") }
                             .buttonStyle(.borderless)
                             .help("Choose location")

@@ -33,6 +33,51 @@ final class RepositoryRefreshTests: XCTestCase {
     }
 
     @MainActor
+    func testCommitPanelsAndRecoverableWorkingDiff() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await Git.run(["init", "-q", "-b", "main"], in: dir)
+        let tracked = dir.appendingPathComponent("tracked")
+        for value in ["first", "second"] {
+            try Data(value.utf8).write(to: tracked)
+            try await Git.run(["add", "tracked"], in: dir)
+            try await Git.run(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgSign=false",
+                               "-c", "core.hooksPath=/dev/null", "commit", "-qm", value, "-m", "body"], in: dir)
+        }
+        let note = dir.appendingPathComponent("note")
+        try Data("working".utf8).write(to: note)
+        let repo = RepositoryModel(info: try await RepositoryInfo.resolve(dir.path))
+        await repo.refresh()
+        let log = GitActivityLog()
+        try await GitActivityLog.$current.withValue(log) {
+            repo.detailsCollapsed = true
+            repo.section = .commits
+            for commit in repo.commits { repo.selectedCommitSHA = commit.sha }
+            repo.detailMode = .tree
+            repo.detailsCollapsed = false
+            try await eventually { repo.commitDetail?.mode == .tree }
+            XCTAssertTrue(log.text.isEmpty)
+            repo.detailMode = .commit
+            try await eventually { repo.commitDetail?.message.contains("body") == true }
+            XCTAssertEqual(log.text, "$ git show")
+            XCTAssertEqual(repo.commitDetail?.files.count, 0)
+            repo.detailMode = .changes
+            try await eventually { repo.commitDetail?.files.first?.path == "tracked" }
+            XCTAssertEqual(log.text, "$ git show\n\n$ git show")
+        }
+        repo.section = .changes
+        let file = try XCTUnwrap(repo.status.unstaged.first { $0.path == "note" })
+        try FileManager.default.removeItem(at: note)
+        repo.selectedChangeIDs = [file.id]
+        try await eventually { repo.changeDiffError?.isEmpty == false }
+        try Data("restored".utf8).write(to: note)
+        repo.reloadChangeDiff()
+        try await eventually { repo.changeDiff.contains { $0.text == "restored" } }
+        XCTAssertNil(repo.changeDiffError)
+    }
+
+    @MainActor
     func testReferenceLabelsAndVisibilityUseFullNames() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("twig-refs-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

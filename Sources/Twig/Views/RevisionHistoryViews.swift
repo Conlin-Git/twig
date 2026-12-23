@@ -55,7 +55,12 @@ struct RevisionComparisonSheet: View {
                         .help(file.path)
                         .tag(file.id)
                     }
-                    .listStyle(.sidebar).frame(minWidth: 170, idealWidth: 240)
+                    .listStyle(.sidebar)
+                    .contextMenu(forSelectionType: String.self) { ids in
+                        if let file = result.files.first(where: { ids.contains($0.id) }) { CopyPathButtons(paths: [file.path], directory: repo.directory) }
+                    }
+                    .copyable { result.files.first { $0.id == selection }?.path }
+                    .frame(minWidth: 170, idealWidth: 240)
                     // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
                     ZStack {
                         if let file = result.files.first(where: { $0.id == selection }) {
@@ -75,7 +80,7 @@ struct RevisionComparisonSheet: View {
             HStack {
                 if let result {
                     Text("\(result.base.prefix(8)) → \(result.tip.prefix(8)) · \(result.files.count) changed files")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -121,21 +126,11 @@ struct RevisionComparisonSheet: View {
 
 struct RevisionDiff: View {
     let source: FileDiffSource
-    @State private var loaded: (source: FileDiffSource, lines: [DiffLine])?
-
     var body: some View {
         VStack(spacing: 0) {
-            DiffHeader(file: source.file)
+            DiffHeader(file: source.file, directory: source.directory)
             Divider()
-            if let loaded, loaded.source == source {
-                DiffView(lines: loaded.lines, source: source, placeholder: "No text changes")
-            } else {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task(id: source) {
-            let lines = await source.preview()
-            if !Task.isCancelled { loaded = (source, lines) }
+            DiffView(source: source, placeholder: "No text changes")
         }
     }
 }
@@ -174,6 +169,13 @@ struct ReflogSheet: View {
                 .tag(entry.id)
             }
             .listStyle(.inset)
+            .contextMenu(forSelectionType: Int.self) { ids in
+                if let entry = entries.first(where: { ids.contains($0.id) }) {
+                    Button("Copy Commit SHA") { Clipboard.copy(entry.sha) }
+                    Button("Copy Action") { Clipboard.copy(entry.action) }
+                }
+            }
+            .copyable { entries.first { $0.id == selection }?.sha }
             .overlay {
                 if loading { ProgressView().controlSize(.small) }
                 else if let error { Text(error).textSelection(.enabled).padding() }

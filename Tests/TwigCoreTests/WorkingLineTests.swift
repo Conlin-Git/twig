@@ -19,7 +19,7 @@ final class WorkingLineTests: XCTestCase {
         let working = FileDiffSource(FileChange(path: path, kind: .modified, staged: false), scope: .changes, in: directory)
         let staged = FileDiffSource(FileChange(path: path, kind: .modified, staged: true), scope: .changes, in: directory)
         func selection(_ text: Set<String>, source: FileDiffSource, options: DiffDisplayOptions) async throws -> WorkingPatch {
-            let preview = await source.preview(options: options)
+            let preview = try await source.preview(options: options)
             let ids = Set(preview.filter { text.contains($0.text) && ($0.kind == .added || $0.kind == .removed) }.map(\.id))
             XCTAssertEqual(ids.count, text.count)
             return try XCTUnwrap(WorkingPatch(lineIDs: ids, in: preview))
@@ -63,7 +63,7 @@ final class WorkingLineTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
         func move(_ content: Set<String>, _ kind: ChangeKind, staged: Bool) async throws {
             let source = FileDiffSource(FileChange(path: path, kind: kind, staged: staged), scope: .changes, in: directory)
-            let preview = await source.preview()
+            let preview = try await source.preview()
             let ids = Set(preview.filter { content.contains($0.text) }.map(\.id))
             XCTAssertEqual(ids.count, content.count)
             let selection = try XCTUnwrap(WorkingPatch(lineIDs: ids, in: preview))

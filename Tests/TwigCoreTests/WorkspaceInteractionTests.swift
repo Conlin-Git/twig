@@ -11,6 +11,7 @@ final class WorkspaceInteractionTests: XCTestCase {
         let window = NSPanel(contentRect: NSRect(x: -10000, y: -10000, width: width, height: 420),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.contentView = NSHostingView(rootView: view)
+        window.placeQuietly()
         window.orderBack(nil)
         return window
     }
@@ -53,6 +54,7 @@ final class WorkspaceInteractionTests: XCTestCase {
         defer { controller.close() }
         controller.workspace.attach(repo)
         let window = try XCTUnwrap(controller.window)
+        window.placeQuietly()
         window.orderBack(nil)
         let host = try XCTUnwrap(window.contentView)
         func click(_ ref: String, count: Int) throws {

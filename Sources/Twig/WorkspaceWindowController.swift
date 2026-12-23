@@ -148,7 +148,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         }
         if AppDelegate.shared.quiet {
             // 自检：保持真实尺寸计算，只把窗口移到屏幕外。
-            window.setFrame(NSRect(origin: NSPoint(x: -12000, y: 80), size: frame.size), display: false)
+            window.setFrame(NSRect(origin: .zero, size: frame.size), display: false)
+            window.placeQuietly()
         } else {
             window.setFrame(frame, display: false)
         }
@@ -202,21 +203,49 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 先按关闭前的标签保存工作区，再停掉各仓库的监听。
         workspaceSwitcher.finish()
         Self.all.removeAll { $0 === self }
+        for repository in workspace.repositories { repository.shutdown() }
     }
 
     // MARK: - 打开仓库
 
-    /// 拖动标签到另一个窗口：仓库移入目标窗口成为标签，原窗口空了就关闭。
-    static func moveRepository(_ id: UUID, to target: WorkspaceModel) {
-        guard let source = all.first(where: { $0.workspace.repositories.contains { $0.id == id } }),
-              let destination = all.first(where: { $0.workspace === target }), source !== destination,
-              let repo = source.workspace.detach(id) else { return }
-        destination.workspace.attach(repo)
-        destination.window?.makeKeyAndOrderFront(nil)
-        if source.workspace.repositories.isEmpty { source.window?.close() }
+    /// 恢复默认工作区上次打开的标签。
+    func restoreDefaultWorkspace() { _ = workspaceSwitcher.restoreDefault() }
+
+    static func owner(of workspace: WorkspaceModel) -> WorkspaceWindowController? {
+        all.first { $0.workspace === workspace }
     }
+
+    /// 移动标签：同一窗口内调整顺序，否则移入目标窗口（index 为插入位置，默认末尾），原窗口空了就关闭。
+    static func moveRepository(_ id: UUID, to target: WorkspaceModel, at index: Int? = nil) {
+        guard let source = all.first(where: { $0.workspace.repositories.contains { $0.id == id } }),
+              let destination = owner(of: target) else { return }
+        if source === destination {
+            target.moveRepository(id: id, to: index ?? target.repositories.count)
+            return
+        }
+        guard let repo = source.workspace.detach(id) else { return }
+        destination.workspace.attach(repo, at: index)
+        destination.present()
+        if source.workspace.repositories.isEmpty {
+            source.workspaceSwitcher.handOffWriting(to: destination.workspaceSwitcher)
+            source.window?.close()
+        }
+    }
+
+    /// 关闭一个标签。它是窗口里最后一个时直接关闭窗口，与红色关闭按钮一致：已存工作区保留这个标签。
+    static func closeRepository(_ id: UUID, in workspace: WorkspaceModel) {
+        if workspace.repositories.count == 1, workspace.repositories[0].id == id, let window = owner(of: workspace)?.window {
+            window.performClose(nil)
+        } else {
+            workspace.close(id)
+        }
+    }
+
+    /// 松开的位置落在新窗口顶部往下这么多的地方。
+    private static let tearOffTopInset: CGFloat = 26
 
     /// 把标签拖到窗口外：仓库拆出为独立窗口，窗口顶部中间对准松开的位置。窗口里只有这一个仓库时不动。
     static func tearOffRepository(_ id: UUID, at point: NSPoint) {
@@ -225,14 +254,26 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
               let repo = source.workspace.detach(id) else { return }
         let controller = make()
         controller.workspace.attach(repo)
-        if let window = controller.window {
+        if let window = controller.window, !AppDelegate.shared.quiet {
             var frame = window.frame
-            frame.origin = NSPoint(x: point.x - frame.width / 2, y: point.y - frame.height + 26)
+            frame.origin = NSPoint(x: point.x - frame.width / 2, y: point.y - frame.height + tearOffTopInset)
             let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) }
             window.setFrame(fitted(frame, minSize: window.minSize, screen: screen), display: false)
         }
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        controller.present()
+    }
+
+    /// 菜单里的 Move Tab to New Window：新窗口相对原窗口向右下错开。
+    static func moveTabOut(_ id: UUID, from workspace: WorkspaceModel) {
+        guard let frame = owner(of: workspace)?.window?.frame else { return }
+        tearOffRepository(id, at: NSPoint(x: frame.midX + 22, y: frame.maxY - 22 - tearOffTopInset))
+    }
+
+    /// 显示窗口；自检时留在屏幕外，不抢焦点。
+    func present() {
+        if AppDelegate.shared.quiet { window?.orderBack(nil); return }
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     /// 已打开全部这些仓库的窗口：优先仓库恰好一致的，其次最靠前的。
@@ -249,8 +290,8 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         return candidates.first { $0.workspace.repositories.count == Set(roots).count } ?? candidates.first
     }
 
-    func add(_ infos: [RepositoryInfo]) {
-        workspace.add(infos)
+    func add(_ infos: [RepositoryInfo], selectFirst: Bool = true) {
+        workspace.add(infos, selectFirst: selectFirst)
         if !AppDelegate.shared.quiet { Recents.add(infos.map(\.root.path)) }
     }
 
@@ -276,8 +317,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     @objc func moveTabOut(_ sender: Any?) {
-        guard let selected, let frame = window?.frame else { return }
-        Self.tearOffRepository(selected.id, at: NSPoint(x: frame.midX + 22, y: frame.maxY - 22))
+        if let selected { Self.moveTabOut(selected.id, from: workspace) }
     }
 
     @objc func mergeWorkspaceWindows(_ sender: Any?) {
@@ -294,9 +334,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     }
 
     @objc func closeTab(_ sender: Any?) {
-        guard let repo = selected else { window?.performClose(sender); return }
-        workspace.close(repo.id)
-        if workspace.repositories.isEmpty { window?.performClose(sender) }
+        // 设置面板等作为 key window 时，菜单动作也会沿主窗口的响应链到这里，此时应关闭面板而不是后面的标签。
+        if let key = NSApp.keyWindow, key !== window { key.performClose(sender); return }
+        guard let selected else { window?.performClose(sender); return }
+        Self.closeRepository(selected.id, in: workspace)
     }
 
     @objc func selectNextRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(1) }
@@ -317,6 +358,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     @objc func quickFetch(_ sender: Any?) { if let repo = selected { Task { await repo.fetch() } } }
     @objc func quickPull(_ sender: Any?) { if let repo = selected { Task { await repo.quickPull() } } }
     @objc func quickPush(_ sender: Any?) { if let repo = selected { Task { await repo.quickPush() } } }
+    @objc func cancelActivity(_ sender: Any?) { selected?.cancelActivity() }
     @objc func saveStash(_ sender: Any?) { selected?.sheet = .saveStash([]) }
     @objc func newBranch(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newBranch(target) } }
     @objc func newTag(_ sender: Any?) { if let repo = selected, let target = repo.headTarget { repo.sheet = .newTag(target) } }
@@ -341,6 +383,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
             }
             return !repo.remotes.isEmpty
         }
+        if action == #selector(cancelActivity(_:)) { return selected?.canCancelActivity == true }
         if action == #selector(saveStash(_:)) {
             guard let repo = selected else { return false }
             return !repo.isBusy && !repo.isMerging && !repo.status.isEmpty

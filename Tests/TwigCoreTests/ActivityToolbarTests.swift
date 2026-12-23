@@ -44,6 +44,7 @@ import TwigCore
         defer { controller.workspace.close(model.id) }
         let window = try XCTUnwrap(controller.window)
         window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+        window.placeQuietly()
         window.orderBack(nil)
         let frame = try XCTUnwrap(window.contentView?.superview)
         frame.layoutSubtreeIfNeeded()

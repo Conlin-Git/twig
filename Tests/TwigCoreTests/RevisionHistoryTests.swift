@@ -9,7 +9,7 @@ final class RevisionHistoryTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try await Git.run(["init", "-q", "-b", "main"], in: dir)
-        let records = (1...3001).map { index in
+        let records = (1...6001).map { index in
             """
             commit refs/heads/main
             committer Test <test@example.invalid> \(1700000000 + index) +0000
@@ -26,7 +26,16 @@ final class RevisionHistoryTests: XCTestCase {
         XCTAssertTrue(repo.hasOlderCommits)
         let initialSelection = repo.selectedCommitSHA
         await repo.loadOlderCommits()
-        XCTAssertEqual(repo.commits.count, 3001)
+        XCTAssertEqual(repo.commits.count, 6000)
+        XCTAssertTrue(repo.hasOlderCommits)
+        XCTAssertEqual(Set(repo.commits.map(\.sha)).count, 6000)
+        // Move HEAD before the last page is requested. The overlap must trigger a full reconciliation.
+        try await Git.run(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                           "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "new tip"], in: dir)
+        await repo.loadOlderCommits()
+        XCTAssertEqual(repo.commits.first?.subject, "new tip")
+        XCTAssertEqual(repo.commits.count, 6002)
+        XCTAssertEqual(Set(repo.commits.map(\.sha)).count, 6002)
         XCTAssertFalse(repo.hasOlderCommits)
         XCTAssertEqual(repo.selectedCommitSHA, initialSelection)
 
@@ -76,7 +85,7 @@ final class RevisionHistoryTests: XCTestCase {
         XCTAssertEqual(file.path, after)
         try "dirty worktree\n".write(to: renamed, atomically: true, encoding: .utf8)
         let source = FileDiffSource(file, scope: .revisions(base: first, tip: second), in: dir)
-        let lines = await source.preview()
+        let lines = try await source.preview()
         XCTAssertEqual(lines.filter { $0.kind == .added }.map(\.text), ["updated"])
         let history = try await FileHistory.entries(path: after, revision: second, limit: 3, in: dir)
         XCTAssertEqual(history.map(\.id), [second, first])

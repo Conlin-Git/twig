@@ -22,7 +22,7 @@ final class WorkingHunkTests: XCTestCase {
         let working = FileDiffSource(FileChange(path: path, kind: .modified, staged: false), scope: .changes, in: directory)
         let staged = FileDiffSource(FileChange(path: path, kind: .modified, staged: true), scope: .changes, in: directory)
         let options = DiffDisplayOptions(context: 2)
-        let lines = await working.preview(options: options)
+        let lines = try await working.preview(options: options)
         let headings = lines.filter { $0.kind == .hunk }
         XCTAssertEqual(headings.count, 2)
         let last = try XCTUnwrap(headings.last)
@@ -32,7 +32,7 @@ final class WorkingHunkTests: XCTestCase {
         XCTAssertEqual(afterStage.text, "first\r\n" + middle + "LAST\t!")
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), edited)
 
-        let stagedLines = await staged.preview(options: options)
+        let stagedLines = try await staged.preview(options: options)
         let stagedHunk = try XCTUnwrap(WorkingPatch(heading: 0, in: stagedLines))
         try await staged.transfer(stagedHunk, options: options)
         let afterUnstage = try await Git.run(["show", ":" + path], in: directory)

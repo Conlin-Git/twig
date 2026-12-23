@@ -81,7 +81,7 @@ struct CheckoutBranchPicker: View {
                     .onKeyPress(.upArrow) { move(-1, in: results); return .handled }
                     .onKeyPress(keys: [.return], phases: .down) { press in
                         guard press.modifiers.contains(.command) else { return .ignored }
-                        checkoutSelected(in: results)
+                        checkoutSelected(in: results, inCurrentTab: true)
                         return .handled
                     }
                     .onSubmit { checkoutSelected(in: results) }
@@ -126,7 +126,7 @@ struct CheckoutBranchPicker: View {
                     if let id { proxy.scrollTo(id) }
                 }
             }
-            Button("⌘ - open in current tab") { checkoutSelected(in: results) }
+            Button("⌘ - open in current tab") { checkoutSelected(in: results, inCurrentTab: true) }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(results.isEmpty)
@@ -150,13 +150,14 @@ struct CheckoutBranchPicker: View {
         selection = results[min(max(current + offset, 0), results.count - 1)].id
     }
 
-    private func checkoutSelected(in results: [BranchRef]) {
-        if let ref = results.first(where: { $0.id == selection }) { checkout(ref) }
+    private func checkoutSelected(in results: [BranchRef], inCurrentTab: Bool = false) {
+        if let ref = results.first(where: { $0.id == selection }) { checkout(ref, inCurrentTab: inCurrentTab) }
     }
 
-    private func checkout(_ ref: BranchRef) {
+    /// 分支已在别的工作树检出时，回车和单击打开那个工作树；按住 ⌘ 则坚持在当前标签检出，由 Git 判断是否允许。
+    private func checkout(_ ref: BranchRef, inCurrentTab: Bool = false) {
         dismiss()
         guard !repo.isBusy, !ref.isHead else { return }
-        Task { await repo.checkout(ref) }
+        Task { await repo.checkout(ref, openExistingWorktree: !inCurrentTab) }
     }
 }

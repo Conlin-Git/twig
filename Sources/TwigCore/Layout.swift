@@ -126,8 +126,9 @@ public enum CommitGraph {
     }
 
     /// 常见的窄图沿用小数组布局，不建立宽图的历史索引。超出显示宽度再换用宽图算法。
-    private static func narrowLayout(_ commits: [Commit]) -> (rows: [GraphRow], width: Int)? {
-        var lanes: [String?] = []
+    private static func narrowLayout(_ commits: [Commit], startingLanes: [String?]) -> (rows: [GraphRow], width: Int)? {
+        guard startingLanes.count <= displayColumns else { return nil }
+        var lanes = startingLanes
         var rows: [GraphRow] = []
         rows.reserveCapacity(commits.count)
         var width = 1
@@ -153,11 +154,17 @@ public enum CommitGraph {
         return (rows, width)
     }
 
-    public static func layout(_ commits: [Commit]) -> (rows: [GraphRow], width: Int) {
-        if let narrow = narrowLayout(commits) { return narrow }
+    public static func layout(_ commits: [Commit], startingLanes: [String?] = []) -> (rows: [GraphRow], width: Int) {
+        if let narrow = narrowLayout(commits, startingLanes: startingLanes) { return narrow }
         var active = IndexSet()
         var waiting: [String: IndexSet] = [:]
-        var columns: [[LaneHistory.Change]] = []
+        // 行号 -1 是前一页结尾；旧页的图线快照不再参与本页布局。
+        var columns = startingLanes.enumerated().map { column, target -> [LaneHistory.Change] in
+            guard let target else { return [] }
+            active.insert(column)
+            waiting[target, default: []].insert(column)
+            return [.init(row: -1, target: target)]
+        }
         var layouts = [RowLayout]()
         layouts.reserveCapacity(commits.count)
         var width = 1
@@ -284,6 +291,8 @@ public struct FileTreeRow: Identifiable, Hashable, Sendable {
     public let depth: Int
     public let name: String
     public let kind: Kind
+
+    public var isFile: Bool { if case .file = kind { true } else { false } }
 }
 
 public enum FileTree {

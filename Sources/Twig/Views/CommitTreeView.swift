@@ -5,6 +5,11 @@ struct CommitTreeView: View {
     let commit: String
     let repo: RepositoryModel
     @State private var selected: CommitTreeItem?
+    @State private var history: HistoryPath?
+    private struct HistoryPath: Identifiable {
+        let id: String
+        let blame: Bool
+    }
 
     var body: some View {
         HSplitView {
@@ -12,6 +17,17 @@ struct CommitTreeView: View {
                 CommitTreeLevel(object: commit, parent: Data(), directory: repo.directory)
             }
             .listStyle(.plain)
+            .contextMenu(forSelectionType: CommitTreeItem.self) { items in
+                if let item = items.first {
+                    if item.file.kind == .blob {
+                        Button("File History…") { history = HistoryPath(id: item.path, blame: false) }
+                        Button("Blame / Timeline…") { history = HistoryPath(id: item.path, blame: true) }
+                        Divider()
+                    }
+                    CopyPathButtons(paths: [item.path], directory: repo.directory)
+                }
+            }
+            .copyable { selected?.path }
             .frame(minWidth: 170, idealWidth: 260, maxWidth: 440)
             // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
             ZStack {
@@ -23,6 +39,7 @@ struct CommitTreeView: View {
             }
             .frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .sheet(item: $history) { FileHistorySheet(repo: repo, path: $0.id, revision: commit, blame: $0.blame) }
     }
 }
 
@@ -30,6 +47,7 @@ struct CommitTreeView: View {
 private struct CommitTreeItem: Identifiable, Hashable {
     let id: Data
     let file: CommitFile
+    var path: String { String(decoding: id, as: UTF8.self) }
 
     init(parent: Data, file: CommitFile) {
         self.file = file
@@ -66,7 +84,7 @@ private struct CommitTreeLevel: View {
                 }
             }
         } else if let error {
-            Text(error).foregroundStyle(.secondary)
+            Text(error).foregroundStyle(.secondary).textSelection(.enabled)
         } else {
             ProgressView().controlSize(.small)
                 .task {
@@ -112,14 +130,14 @@ struct CommitFileView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(file.name).lineLimit(1).truncationMode(.head)
+                Text(file.name).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
                 if let size = loaded?.size { Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)).foregroundStyle(.secondary) }
             }
             .controlSize(.small).font(.caption).padding(6)
             Divider()
             Group {
-                if let error { Text(error) }
+                if let error { Text(error).textSelection(.enabled) }
                 else if let loaded {
                     switch loaded.body {
                     case .text(let text): CommitFileText(text: text)
@@ -149,6 +167,8 @@ private struct CommitFileText: NSViewRepresentable {
         let scroll = NSTextView.scrollableTextView()
         if let editor = scroll.documentView as? NSTextView {
             editor.isEditable = false
+            editor.usesFindBar = true
+            editor.isIncrementalSearchingEnabled = true
             editor.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             editor.string = text
         }

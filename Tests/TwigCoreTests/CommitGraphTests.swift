@@ -64,6 +64,13 @@ final class CommitGraphTests: XCTestCase {
         }
         commits += (0..<5).map { commit("shared-\($0)", []) }
         assertSameLayout(commits)
+        let full = CommitGraph.layout(commits)
+        for split in [1, 20, 44, 63] {
+            let first = CommitGraph.layout(Array(commits[..<split]))
+            let next = CommitGraph.layout(Array(commits[split...]), startingLanes: first.rows.last!.after)
+            XCTAssertEqual(first.rows + next.rows, full.rows)
+            XCTAssertEqual(max(first.width, next.width), full.width)
+        }
     }
 
     func testFastAndCompactLayoutsAtDisplayThreshold() {

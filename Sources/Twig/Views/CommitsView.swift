@@ -23,45 +23,47 @@ struct CommitsView: View {
 
     private var history: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("History").font(.headline)
-                Spacer()
-                Menu {
-                    Button("Show Current Branch History") {
-                        if let sha = repo.headSHA { repo.showHistory(of: "HEAD", at: sha) }
-                    }
-                    Button("Show All References") { repo.clearFilter() }
-                        .disabled(repo.filteredRefs.isEmpty && repo.referencePreferences.hidden.isEmpty)
-                    Divider()
-                    Toggle("Follow First Parents", isOn: $repo.firstParentOnly)
-                    Toggle("Include Reflog Commits", isOn: $repo.includeReflogHistory)
-                        .disabled(!repo.filteredRefs.isEmpty || !repo.referencePreferences.hidden.isEmpty)
-                    Toggle("Include Stash Commits", isOn: $repo.includeStashHistory)
-                        .disabled(!repo.filteredRefs.isEmpty)
-                    Toggle("Show Tag Labels", isOn: $repo.showTagBadges)
-                    Button("Collapse Loaded Merges") { repo.setAllMergesCollapsed(true) }
-                    Button("Expand All Merges") { repo.setAllMergesCollapsed(false) }
-                } label: { Label("History Options", systemImage: "line.3.horizontal.decrease.circle") }
-                .fixedSize()
-                Button { repo.sheet = .compareRevisions(repo.selectedCommit.map { repo.target($0) }) } label: {
-                    Label("Compare Revisions", systemImage: "arrow.left.arrow.right")
-                }
-                Button { repo.sheet = .reflog } label: {
-                    Label("Reflog", systemImage: "clock.arrow.circlepath")
-                }
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .disabled(!repo.hasHEAD)
-            Divider()
             if !repo.filteredRefs.isEmpty || !repo.referencePreferences.hidden.isEmpty {
                 FilterBar(repo: repo)
                 Divider()
             }
             CommitListView(repo: repo, selection: repo.historySelectionSignal)
         }
+    }
+}
+
+struct HistoryOptionsMenu: View {
+    @ObservedObject var repo: RepositoryModel
+
+    var body: some View {
+        Menu {
+            Button("Show Current Branch History") {
+                if let sha = repo.headSHA { repo.showHistory(of: "HEAD", at: sha) }
+            }
+            Button("Show All References") { repo.clearFilter() }
+                .disabled(repo.filteredRefs.isEmpty && repo.referencePreferences.hidden.isEmpty)
+            Divider()
+            Toggle("Follow First Parents", isOn: $repo.firstParentOnly)
+            Toggle("Include Reflog Commits", isOn: $repo.includeReflogHistory)
+                .disabled(!repo.filteredRefs.isEmpty || !repo.referencePreferences.hidden.isEmpty)
+            Toggle("Include Stash Commits", isOn: $repo.includeStashHistory)
+                .disabled(!repo.filteredRefs.isEmpty)
+            Toggle("Show Tag Labels", isOn: $repo.showTagBadges)
+            Button("Collapse Loaded Merges") { repo.setAllMergesCollapsed(true) }
+            Button("Expand All Merges") { repo.setAllMergesCollapsed(false) }
+            Divider()
+            Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.selectedCommit.map { repo.target($0) }) }
+            Button("Reflog…") { repo.sheet = .reflog }
+        } label: {
+            Label("History Options", systemImage: "slider.horizontal.3")
+                .labelStyle(.iconOnly)
+                .frame(width: 24, height: 24)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(!repo.hasHEAD)
+        .help("History Options")
     }
 }
 
@@ -83,13 +85,14 @@ private struct FilterBar: View {
                     .foregroundStyle(.secondary)
                     .help(repo.referencePreferences.hidden.sorted().joined(separator: "\n"))
             }
-            Spacer(minLength: 8)
             Button("Clear filter") { repo.clearFilter() }
                 .buttonStyle(.link)
+                .fixedSize()
+            Spacer(minLength: 0)
         }
-        .font(.system(size: 13))
+        .font(.system(size: 12))
         .padding(.horizontal, 12)
-        .frame(height: 30)
+        .frame(height: 24)
         .background(Palette.chrome)
     }
 }
@@ -110,7 +113,7 @@ struct CommitListView: View {
         let remotes = Set(repo.remotes)
         GeometryReader { viewport in
             ScrollViewReader { proxy in
-                ScrollView([.horizontal, .vertical]) {
+                HorizontalOverflowScrollView([.horizontal, .vertical]) {
                     LazyVStack(spacing: 0) {
                         ForEach(repo.commits) { commit in
                             CommitRow(commit: commit,
@@ -146,22 +149,19 @@ struct CommitListView: View {
                         }
                     }
                     .frame(width: max(viewport.size.width, 760))
-                    .background(OverlayScrollStyle())
                 }
                 .background(Palette.history)
                 .focusable()
                 .focused($focused)
                 .focusEffectDisabled()
-                .onCopyCommand {
-                    guard let sha = repo.selectedCommitSHA else { return [] }
-                    return [NSItemProvider(object: sha as NSString)]
+                .copyable { repo.selectedCommitSHA }
+                .onKeyPress(keys: [.downArrow, .upArrow, .home, .end, .pageUp, .pageDown, .leftArrow, .rightArrow, .return]) { press in
+                    guard press.modifiers.isDisjoint(with: [.command, .option, .control]) else { return .ignored }
+                    return handle(press.key, page: max(1, Int(viewport.size.height / rowHeight) - 1), proxy)
                 }
-                .onKeyPress(.downArrow) { move(1, proxy); return .handled }
-                .onKeyPress(.upArrow) { move(-1, proxy); return .handled }
-                .onChange(of: repo.scrollTarget, initial: true) { _, target in
-                    guard let target else { return }
+                .onChange(of: repo.scrollRequest, initial: true) { _, _ in
+                    guard let target = repo.takeScrollRequest() else { return }
                     withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(target, anchor: .center) }
-                    repo.scrollTarget = nil
                 }
                 .overlay {
                     if repo.commits.isEmpty {
@@ -174,9 +174,32 @@ struct CommitListView: View {
         }
     }
 
+    private func handle(_ key: KeyEquivalent, page: Int, _ proxy: ScrollViewProxy) -> KeyPress.Result {
+        switch key {
+        case .downArrow: move(1, proxy)
+        case .upArrow: move(-1, proxy)
+        case .pageDown: move(page, proxy)
+        case .pageUp: move(-page, proxy)
+        case .home: move(-repo.commits.count, proxy)
+        case .end: move(repo.commits.count, proxy)
+        case .leftArrow, .rightArrow:
+            // 与树形列表一致：左键折叠合并提交带入的分支，右键展开。
+            guard let commit = repo.selectedCommit, commit.parents.count > 1,
+                  repo.isCollapsed(commit) == (key == .rightArrow) else { return .ignored }
+            repo.toggleCollapse(commit)
+        case .return:
+            guard let commit = repo.selectedCommit else { return .ignored }
+            CommitDetailWindow.show(commit, from: repo)
+        default: return .ignored
+        }
+        return .handled
+    }
+
+    /// 没有选中的提交时从第一行开始。目标行已可见时 scrollTo 不移动列表。
     private func move(_ offset: Int, _ proxy: ScrollViewProxy) {
-        guard let index = repo.selectedCommitSHA.flatMap({ repo.commitPositions[$0] }) else { return }
-        let next = min(max(index + offset, 0), repo.commits.count - 1)
+        guard !repo.commits.isEmpty else { return }
+        let index = repo.selectedCommitSHA.flatMap { repo.commitPositions[$0] }
+        let next = index.map { min(max($0 + offset, 0), repo.commits.count - 1) } ?? 0
         repo.selectHistoryRow(repo.commits[next].sha)
         proxy.scrollTo(repo.commits[next].sha)
     }
@@ -228,6 +251,8 @@ struct CommitMenu: View {
             Menu(tag.name) { TagMenu(repo: repo, tag: tag) }
         }
         Button("Copy Commit Info") { Task { await repo.copyCommitInfo(commit) } }
+        Button("Copy Commit Message") { Task { await repo.copyCommitMessage(commit) } }
+        Button("Copy Subject") { Clipboard.copy(commit.subject) }
         Button("Copy Commit SHA") { repo.copySHA(commit) }.keyboardShortcut("c")
     }
 }
@@ -453,10 +478,18 @@ struct CommitDetailView: View {
             if !repo.detailsCollapsed {
                 Divider()
                 // 新提交的详情读好之前先留着上一个提交的内容（一般只有几十毫秒），超过 250ms 才显示加载圈。
-                if repo.selectedCommitSHA != nil, let detail = repo.commitDetail,
+                if let failure = repo.commitDetailFailure, failure.sha == repo.selectedCommitSHA, failure.mode == repo.detailMode {
+                    VStack(spacing: 8) {
+                        Text("Could not read commit").font(.headline)
+                        Text(verbatim: failure.message).foregroundStyle(.secondary).textSelection(.enabled)
+                        Button("Retry") { repo.reloadCommitDetail() }
+                    }
+                    .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if repo.selectedCommitSHA != nil, let detail = repo.commitDetail,
+                   detail.mode == repo.detailMode,
                    detail.commit.sha == repo.selectedCommitSHA || !repo.commitDetailSlow {
                     if repo.detailMode == .commit {
-                        CommitInfoView(detail: detail)
+                        CommitInfoView(detail: detail, reveal: repo.revealCommit)
                     } else {
                         summary(detail.commit)
                         Divider()
@@ -494,6 +527,7 @@ struct CommitDetailView: View {
             Text(commit.subject).truncationMode(.tail)
             Spacer(minLength: 0)
         }
+        .textSelection(.enabled)
         .lineLimit(1)
         .font(.system(size: 13))
         .padding(.horizontal, 16)
@@ -506,13 +540,14 @@ struct CommitDetailView: View {
         // 否则 HSplitView 每次都会重建整个 NSSplitViewController 的分栏项和焦点链，点选提交明显卡顿。
         HSplitView {
             ZStack {
+                // 过滤词、布局等状态跨提交保留，换提交时只更新内容。
                 CommitChangedFiles(repo: repo, signal: repo.commitDetailSignal, detail: detail)
-                    .id(detail.commit.sha)
             }
             .frame(minWidth: 150, idealWidth: 320)
             ZStack {
-                DiffView(lines: repo.commitFileDiff, source: repo.commitDiffSource,
-                         toolbarFile: detail.files.first { $0.id == repo.selectedCommitFileID },
+                let file = detail.files.first { $0.id == repo.selectedCommitFileID }
+                DiffView(source: (detail.commit.sha == repo.selectedCommitSHA ? file : nil).map { FileDiffSource($0, scope: .commit(detail.commit.sha), in: repo.directory) },
+                         toolbarFile: file,
                          placeholder: detail.files.isEmpty ? "No changes" : "Select a file")
                     .id(repo.selectedCommitFileID)
             }
@@ -525,6 +560,7 @@ struct CommitDetailView: View {
 /// Commit 页：与 Fork 一致，左侧为右对齐的大写小标签，右侧为内容，提交说明在分隔线下方。
 private struct CommitInfoView: View {
     let detail: RepositoryModel.CommitDetail
+    let reveal: (String) -> Void
 
     private let labelWidth: CGFloat = 76
 
@@ -561,7 +597,17 @@ private struct CommitInfoView: View {
                     row("SHA") { Text(detail.commit.sha) }
                     row("PARENTS") {
                         HStack(spacing: 8) {
-                            ForEach(detail.commit.parents, id: \.self) { Text($0.prefix(7)).foregroundStyle(Color.accentColor).underline() }
+                            ForEach(detail.commit.parents, id: \.self) { parent in
+                                Button { reveal(parent) } label: {
+                                    Text(parent.prefix(7)).foregroundStyle(Color.accentColor).underline()
+                                }
+                                .buttonStyle(.plain)
+                                .help("Show parent commit")
+                                .contextMenu {
+                                    Button("Show Parent Commit") { reveal(parent) }
+                                    Button("Copy Parent SHA") { Clipboard.copy(parent) }
+                                }
+                            }
                         }
                     }
                 }

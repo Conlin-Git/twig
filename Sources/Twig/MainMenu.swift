@@ -46,6 +46,7 @@ enum MainMenu {
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
         let find = submenu(edit, "Find")
+        // 焦点不在代码里（如文件列表、过滤框）时，查找命令交给当前窗口显示的代码视图。
         for (title, action, key, modifiers): (String, NSTextFinder.Action, String, NSEvent.ModifierFlags) in [
             ("Find…", .showFindInterface, "f", [.command]),
             ("Find and Replace…", .showReplaceInterface, "f", [.command, .option]),
@@ -53,7 +54,9 @@ enum MainMenu {
             ("Find Previous", .previousMatch, "g", [.command, .shift]),
             ("Use Selection for Find", .setSearchString, "e", [.command])
         ] {
-            item(find, title, #selector(NSTextView.performTextFinderAction(_:)), key, modifiers).tag = action.rawValue
+            let entry = item(find, title, #selector(NSTextView.performTextFinderAction(_:)), key, modifiers)
+            entry.tag = action.rawValue
+            entry.target = CodeFinder.shared
         }
         item(find, "Jump to Selection", #selector(NSTextView.centerSelectionInVisibleArea(_:)), "j")
 
@@ -93,6 +96,7 @@ enum MainMenu {
         alternate(repository, "Quick Pull", #selector(WorkspaceWindowController.quickPull(_:)), "l")
         item(repository, "Push…", #selector(WorkspaceWindowController.push(_:)), "p", [.command, .shift])
         alternate(repository, "Quick Push", #selector(WorkspaceWindowController.quickPush(_:)), "p")
+        item(repository, "Cancel Remote Operation", #selector(WorkspaceWindowController.cancelActivity(_:)), ".")
         repository.addItem(.separator())
         item(repository, "Save Stash…", #selector(WorkspaceWindowController.saveStash(_:)), "h", [.command, .shift])
         repository.addItem(.separator())
@@ -112,8 +116,17 @@ enum MainMenu {
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(.separator())
-        item(window, "Show Next Tab", #selector(WorkspaceWindowController.selectNextRepositoryTab(_:)), "}", [.command])
-        item(window, "Show Previous Tab", #selector(WorkspaceWindowController.selectPreviousRepositoryTab(_:)), "{", [.command])
+        // ⇧Tab 的按键字符是 U+0019（backtab），不是制表符。
+        for (title, action, key, tabKey, tabModifiers): (String, Selector, String, String, NSEvent.ModifierFlags) in [
+            ("Show Next Tab", #selector(WorkspaceWindowController.selectNextRepositoryTab(_:)), "}", "\t", [.control]),
+            ("Show Previous Tab", #selector(WorkspaceWindowController.selectPreviousRepositoryTab(_:)), "{", "\u{19}", [.control, .shift])
+        ] {
+            item(window, title, action, key, [.command, .shift])
+            // 浏览器习惯的 ⌃Tab / ⌃⇧Tab：隐藏的菜单项只提供快捷键，菜单外观不变。
+            let tab = item(window, title, action, tabKey, tabModifiers)
+            tab.isHidden = true
+            tab.allowsKeyEquivalentWhenHidden = true
+        }
         item(window, "Move Tab to New Window", #selector(WorkspaceWindowController.moveTabOut(_:)), "")
         item(window, "Merge Workspace Windows", #selector(WorkspaceWindowController.mergeWorkspaceWindows(_:)), "")
         window.addItem(.separator())

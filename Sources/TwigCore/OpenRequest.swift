@@ -86,7 +86,7 @@ public struct RepositoryInfo: Hashable, Sendable {
     }
 
     /// Resolve a workspace with bounded Git concurrency and keep both tab and error order.
-    public static func resolvePaths(_ paths: [String]) async -> [Result<RepositoryInfo, Error>] {
+    public static func resolvePaths(_ paths: [String], onResolved: @Sendable (Int, Result<RepositoryInfo, Error>) async -> Void = { _, _ in }) async -> [Result<RepositoryInfo, Error>] {
         @Sendable func lookup(_ path: String) async -> Result<RepositoryInfo, Error> {
             do {
                 try Task.checkCancellation()
@@ -94,22 +94,26 @@ public struct RepositoryInfo: Hashable, Sendable {
             } catch { return .failure(error) }
         }
         guard paths.count > 1 else {
-            if let path = paths.first { return [await lookup(path)] }
+            if let path = paths.first {
+                let result = await lookup(path)
+                await onResolved(0, result)
+                return [result]
+            }
             return []
         }
-        return await withTaskGroup(of: (String, Result<RepositoryInfo, Error>).self) { group in
+        var seen = Set<String>()
+        let indices = paths.indices.filter { seen.insert(paths[$0]).inserted }
+        return await withTaskGroup(of: (Int, Result<RepositoryInfo, Error>).self) { group in
             var completed: [String: Result<RepositoryInfo, Error>] = [:]
-            var scheduled = Set<String>()
-            var pending = 0
-            for path in paths where scheduled.insert(path).inserted {
-                if pending == 4, let (key, result) = await group.next() {
-                    completed[key] = result
-                    pending -= 1
-                }
-                group.addTask { (path, await lookup(path)) }
-                pending += 1
+            var pending = indices.makeIterator()
+            for _ in 0..<min(4, indices.count) {
+                if let i = pending.next() { group.addTask { (i, await lookup(paths[i])) } }
             }
-            for await (key, result) in group { completed[key] = result }
+            while let (i, result) = await group.next() {
+                if let next = pending.next() { group.addTask { (next, await lookup(paths[next])) } }
+                completed[paths[i]] = result
+                await onResolved(i, result)
+            }
             return paths.map { completed[$0] ?? .failure(CancellationError()) }
         }
     }

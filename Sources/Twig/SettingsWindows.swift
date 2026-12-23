@@ -60,6 +60,9 @@ extension AppDelegate {
         guard let path = sender.representedObject as? String else { return }
         open(OpenRequest(paths: [path], placement: .currentWindow))
     }
+    /// ⌘W 在设置、关于等窗口里关闭该窗口（工作区窗口由 WorkspaceWindowController 关闭标签）。
+    @objc func closeTab(_ sender: Any?) { NSApp.keyWindow?.performClose(sender) }
+
     @objc func closeWorkspaces(_ sender: Any?) {
         for controller in WorkspaceWindowController.all { controller.window?.performClose(sender) }
     }

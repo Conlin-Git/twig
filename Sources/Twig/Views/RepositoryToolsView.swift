@@ -52,7 +52,12 @@ struct RepositoryToolsView: View {
             HStack {
                 if running { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
+                // 网络操作卡住时可以取消，不必一直等。
+                if running, repo.canCancelActivity {
+                    Button("Cancel") { repo.cancelActivity() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
+                }
                 if let selected {
                     Button(selected.rawValue) { Task { await execute(selected) } }
                         .keyboardShortcut(.defaultAction)
@@ -78,7 +83,7 @@ struct RepositoryToolsView: View {
             Picker("Branch type", selection: $input.flowKind) {
                 ForEach(RepositoryTool.FlowKind.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
             }
-            TextField("Name without branch prefix", text: $input.name)
+            TextField("Name without branch prefix", text: $input.name).focusedOnAppear()
             if action == .flowFinish {
                 Text("Finish merges the branch using Git Flow and removes the completed branch.").foregroundStyle(.secondary)
             } else if action == .flowPublish {
@@ -87,24 +92,24 @@ struct RepositoryToolsView: View {
         case .lfsInit:
             Text("Configure Git LFS filters and its pre-push hook in this repository.").foregroundStyle(.secondary)
         case .lfsTrack, .lfsUntrack:
-            TextField("File pattern, e.g. *.psd", text: $input.name)
+            TextField("File pattern, e.g. *.psd", text: $input.name).focusedOnAppear()
         case .lfsFetch, .lfsPull, .lfsPush:
             Picker("Remote", selection: $input.remote) {
                 ForEach(repo.remotes, id: \.self) { Text($0).tag($0) }
             }
         case .bisectStart:
-            TextField("Known bad revision", text: $input.knownBad)
+            TextField("Known bad revision", text: $input.knownBad).focusedOnAppear()
             TextField("Known good revision", text: $input.knownGood)
         case .good, .bad, .skip:
             Text("Current commit: " + (repo.headSHA.map { String($0.prefix(12)) } ?? "—"))
         case .addSubmodule:
-            TextField("Repository URL or local path", text: $input.name)
+            TextField("Repository URL or local path", text: $input.name).focusedOnAppear()
             TextField("Destination path (optional)", text: $input.path)
         case .updateSubmodule, .syncSubmodule:
-            TextField("Submodule path (empty for all)", text: $input.path)
+            TextField("Submodule path (empty for all)", text: $input.path).focusedOnAppear()
             Toggle("Include nested submodules", isOn: $input.recursive)
         case .saveSetting:
-            TextField("New repository value", text: $input.name)
+            TextField("New repository value", text: $input.name).focusedOnAppear()
         default: EmptyView()
         }
     }
@@ -113,7 +118,8 @@ struct RepositoryToolsView: View {
         switch action {
         case .flowStart, .flowFinish, .flowPublish, .lfsTrack, .lfsUntrack, .addSubmodule, .saveSetting:
             !input.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .bisectStart: !input.knownBad.isEmpty && !input.knownGood.isEmpty
+        case .bisectStart:
+            [input.knownBad, input.knownGood].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         case .lfsFetch, .lfsPull, .lfsPush: !input.remote.isEmpty
         default: true
         }
@@ -145,9 +151,12 @@ struct RepositoryToolsView: View {
         let directory = repo.directory
         var message = ""
         // Keep the command output in this sheet. The repository lock also covers operations from another Twig window.
-        let ok = await repo.perform(action.rawValue + "…") {
+        let ok = await repo.perform(action.rawValue + "…", cancellable: action.usesNetwork) {
             do { message = try await tool.run(action, input: values, in: directory) }
-            catch { message = error.localizedDescription; throw error }
+            catch {
+                message = error is CancellationError ? "Cancelled." : error.localizedDescription
+                throw error
+            }
         }
         await reload()
         output = message.isEmpty && ok ? action.rawValue + " completed." : message

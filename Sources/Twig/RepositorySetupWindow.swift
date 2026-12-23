@@ -34,6 +34,7 @@ private struct RepositorySetupView: View {
     @State private var submodules = false
     @State private var running = false
     @State private var failure: String?
+    @State private var cancellation: GitCancellation?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -73,7 +74,9 @@ private struct RepositorySetupView: View {
                     Text(cloning ? "Cloning repository…" : "Creating repository…").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { finish(nil) }.keyboardShortcut(.cancelAction).disabled(running)
+                // 克隆进行中时终止克隆并留在弹窗里，可以改地址重试。
+                Button("Cancel") { if running { cancellation?.cancel() } else { finish(nil) } }
+                    .keyboardShortcut(.cancelAction).disabled(running && !cloning)
                 Button(cloning ? "Clone" : "Create", action: submit)
                     .keyboardShortcut(.defaultAction)
                     .disabled(running || !RepositorySetup.validFolderName(folder) ||
@@ -101,8 +104,15 @@ private struct RepositorySetupView: View {
         failure = nil
         let operation: RepositorySetup = cloning ? .clone(source: source, includeSubmodules: submodules)
                                                   : .create(initialBranch: initialBranch)
+        let cancellation = GitCancellation()
+        self.cancellation = cancellation
         Task {
-            do { finish(try await operation.run(in: parent, folderName: folder)) }
+            do {
+                finish(try await GitCancellation.$current.withValue(cancellation) {
+                    try await operation.run(in: parent, folderName: folder)
+                })
+            }
+            catch is CancellationError {}
             catch { failure = error.localizedDescription }
             running = false
         }

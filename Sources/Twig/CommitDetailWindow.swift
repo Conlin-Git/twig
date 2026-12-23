@@ -2,11 +2,10 @@ import AppKit
 import SwiftUI
 import TwigCore
 
-/// 独立窗口有自己的提交选择与详情标签，浏览父提交不会改变主窗口。
+/// 独立窗口有自己的提交选择与详情标签，浏览父提交不会改变主窗口。只读取要看的提交，不加载历史、引用和远程。
 @MainActor
 final class CommitDetailWindow: NSWindowController, NSWindowDelegate {
     private var model: RepositoryModel?
-    private var initialLoad: Task<Void, Never>?
     private static var opened: [ObjectIdentifier: CommitDetailWindow] = [:]
 
     static func show(_ commit: Commit, from source: RepositoryModel) {
@@ -17,7 +16,8 @@ final class CommitDetailWindow: NSWindowController, NSWindowDelegate {
         let controller = CommitDetailWindow(window: window)
         controller.model = model
         window.contentView = NSHostingView(rootView: CommitDetailView(repo: model, selection: model.historySelectionSignal,
-                                                                      detail: model.commitDetailSignal, separate: true))
+                                                                      detail: model.commitDetailSignal, separate: true)
+            .modifier(FailureAlert(repo: model)))
         window.title = source.info.title + " — Commit Details"
         window.minSize = NSSize(width: 620, height: 310)
         window.isReleasedWhenClosed = false
@@ -25,20 +25,16 @@ final class CommitDetailWindow: NSWindowController, NSWindowDelegate {
         window.center()
         opened[ObjectIdentifier(controller)] = controller
         if AppDelegate.shared.quiet {
-            window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+            window.placeQuietly()
             window.orderBack(nil)
         } else {
             controller.showWindow(nil)
         }
-        model.section = .commits
-        controller.initialLoad = Task {
-            await model.refresh(.remotes)
-            if !Task.isCancelled { model.revealCommit(commit.sha) }
-        }
+        model.showOnly(commit, remoteRefs: Set(source.branches.lazy.filter(\.isRemote).map(\.fullName)))
     }
 
     func windowWillClose(_ notification: Notification) {
-        initialLoad?.cancel()
+        model?.shutdown()
         Self.opened.removeValue(forKey: ObjectIdentifier(self))
     }
 }

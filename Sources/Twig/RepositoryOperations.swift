@@ -38,25 +38,46 @@ extension RepositoryModel {
         if let first = conflictedFiles.first { selectedChangeIDs = [first.id] }
     }
 
-    private func confirm(_ title: String, _ message: String, _ action: String, destructive: Bool = false) -> Bool {
+    /// 显示这个仓库的窗口；已有弹窗时取最上层的弹窗。
+    private func hostWindow() async -> NSWindow? {
+        let controller = WorkspaceWindowController.all.first { $0.workspace.repositories.contains { $0 === self } }
+        var window = controller?.window ?? NSApp.keyWindow
+        // 操作弹窗已关闭但动画还没结束时，挂在它上面的确认框会跟着消失，先等它收起。
+        for _ in 0..<40 where sheet == nil && window?.attachedSheet != nil { try? await Task.sleep(for: .milliseconds(25)) }
+        while let sheet = window?.attachedSheet { window = sheet }
+        return window
+    }
+
+    /// 在仓库窗口上确认，不阻塞主线程。破坏性操作由 Cancel 响应 Return 和 Esc，随手按回车不会执行。
+    func confirm(_ title: String, _ message: String, _ action: String, destructive: Bool = false) async -> Bool {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
         alert.addButton(withTitle: action)
-        alert.addButton(withTitle: "Cancel")
-        if destructive { alert.buttons.first?.hasDestructiveAction = true }
-        return alert.runModal() == .alertFirstButtonReturn
+        let cancel = alert.addButton(withTitle: "Cancel")
+        if destructive {
+            alert.buttons[0].hasDestructiveAction = true
+            alert.buttons[0].keyEquivalent = ""
+            cancel.keyEquivalent = "\r"
+            alert.layout()
+            let escape = NSButton(frame: .zero)
+            escape.isTransparent = true
+            escape.setAccessibilityElement(false)
+            escape.keyEquivalent = "\u{1b}"
+            escape.target = cancel
+            escape.action = #selector(NSButton.performClick(_:))
+            alert.window.contentView?.addSubview(escape)
+        }
+        guard let hostWindow = await hostWindow() else { return AppDelegate.shared.quiet ? false : alert.runModal() == .alertFirstButtonReturn }
+        return await alert.beginSheetModal(for: hostWindow) == .alertFirstButtonReturn
     }
 
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
+    private func copy(_ text: String) { Clipboard.copy(text) }
 
     // MARK: - Fetch / Pull / Push
 
     func fetch(remote: String?) async {
-        await perform(remote.map { "Fetching \($0)…" } ?? "Fetching…") {
+        await perform(remote.map { "Fetching \($0)…" } ?? "Fetching…", cancellable: true) {
             try await Git.run(GitCommand.fetch(remote: remote), in: directory)
         }
     }
@@ -91,7 +112,7 @@ extension RepositoryModel {
     func deleteBranch(_ ref: BranchRef, alsoRemote: Bool) async {
         let upstream = alsoRemote ? upstreamRemote(of: ref) : nil
         var notMerged = false
-        await perform("Deleting \(ref.name)…") {
+        await perform("Deleting \(ref.name)…", cancellable: upstream != nil) {
             do {
                 try await Git.run(GitCommand.deleteBranch(ref.name, force: false), in: directory)
             } catch let error as GitError where error.output.contains("not fully merged") {
@@ -102,10 +123,16 @@ extension RepositoryModel {
                 try await Git.run(GitCommand.deleteRemoteBranch(remote: remote, branch: upstream.branchName), in: directory)
             }
         }
-        guard notMerged, confirm("Branch '\(ref.name)' is not fully merged.",
-                                 "Deleting it will lose the commits that are only on this branch.", "Delete anyway",
-                                 destructive: true) else { return }
-        await perform("Deleting \(ref.name)…") {
+        let remoteNote = upstream.map { " The remote branch '\($0.name)' will also be deleted." } ?? ""
+        guard notMerged, await confirm("Branch '\(ref.name)' is not fully merged.",
+                                       "Deleting it will lose the commits that are only on this branch." + remoteNote, "Delete anyway",
+                                       destructive: true) else { return }
+        await perform("Deleting \(ref.name)…", cancellable: upstream != nil) {
+            // 确认期间分支可能有了新提交，那些提交不在刚才确认的范围内。
+            let tip = try await Git.run(["rev-parse", "--verify", "refs/heads/" + ref.name], in: directory, readOnly: true)
+            guard tip.text.trimmingCharacters(in: .newlines) == ref.sha else {
+                throw NSError(domain: "Twig.Branch", code: 1, userInfo: [NSLocalizedDescriptionKey: "The branch changed. Review it and try again."])
+            }
             try await Git.run(GitCommand.deleteBranch(ref.name, force: true), in: directory)
             if let upstream, let remote = upstream.remote {
                 try await Git.run(GitCommand.deleteRemoteBranch(remote: remote, branch: upstream.branchName), in: directory)
@@ -114,8 +141,10 @@ extension RepositoryModel {
     }
 
     func deleteRemoteBranch(_ ref: BranchRef) async {
-        guard let remote = ref.remote else { return }
-        await perform("Deleting \(ref.name)…") {
+        guard let remote = ref.remote, await confirm("Delete remote branch '\(ref.name)'?",
+                                                     "The branch will be deleted from the remote repository.", "Delete",
+                                                     destructive: true) else { return }
+        await perform("Deleting \(ref.name)…", cancellable: true) {
             try await Git.run(GitCommand.deleteRemoteBranch(remote: remote, branch: ref.branchName), in: directory)
         }
     }
@@ -144,8 +173,8 @@ extension RepositoryModel {
 
     func checkoutDetached(_ target: Target) async {
         guard !isBusy, !isMerging else { return }
-        guard confirm("Checkout '\(target.label)'?",
-                      "You will be in 'detached HEAD' state. Commits made there do not belong to any branch.", "Checkout")
+        guard await confirm("Checkout '\(target.label)'?",
+                            "You will be in 'detached HEAD' state. Commits made there do not belong to any branch.", "Checkout")
         else { return }
         await perform("Checking out \(target.label)…") {
             try await Git.run(GitCommand.checkoutDetached(target.sha), in: directory)
@@ -156,7 +185,7 @@ extension RepositoryModel {
 
     func createTag(_ name: String, at target: Target, message: String, pushToAllRemotes: Bool) async {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        await perform("Creating tag \(name)…") {
+        await perform("Creating tag \(name)…", cancellable: pushToAllRemotes) {
             try await Git.run(GitCommand.createTag(name, at: target.sha, annotated: !trimmed.isEmpty), in: directory,
                               input: trimmed.isEmpty ? nil : trimmed + "\n")
             if pushToAllRemotes {
@@ -166,14 +195,14 @@ extension RepositoryModel {
     }
 
     func pushTag(_ tag: TagRef, to remote: String) async {
-        await perform("Pushing \(tag.name) to \(remote)…") {
+        await perform("Pushing \(tag.name) to \(remote)…", cancellable: true) {
             try await Git.run(GitCommand.pushTag(tag.name, remote: remote), in: directory)
         }
     }
 
     /// 删除标签；勾选 “Delete tag from remote repositories” 时从每个远程删除（远程本来没有该标签不算失败）。
     func deleteTag(_ tag: TagRef, fromRemotes: Bool) async {
-        await perform("Deleting tag \(tag.name)…") {
+        await perform("Deleting tag \(tag.name)…", cancellable: fromRemotes) {
             if fromRemotes {
                 for remote in remotes {
                     do {
@@ -188,45 +217,46 @@ extension RepositoryModel {
     // MARK: - 合并 / 变基
 
     func rebase(onto target: Target, updateRefs: Bool, autostash: Bool) async {
-        await perform("Rebasing onto \(target.label)…", mayConflict: true) {
+        let ok = await perform("Rebasing onto \(target.label)…", mayConflict: true) {
             try await Git.run(GitCommand.rebase(onto: target.revision, updateRefs: updateRefs, autostash: autostash), in: directory)
         }
-        showConflictsIfAny()
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func interactiveRebase(_ items: [RebaseItem], plan: InteractiveRebase.Plan, updateRefs: Bool) async {
-        await perform("Rebasing…", mayConflict: true) {
+        let ok = await perform("Rebasing…", mayConflict: true) {
             try await InteractiveRebase.run(items, plan: plan, updateRefs: updateRefs, in: directory)
         }
-        showConflictsIfAny()
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func continueOperation() async {
         guard let kind = mergeState?.kind, let arguments = GitCommand.continueOperation(kind) else { return }
-        await perform("Continuing \(kind.title.lowercased())…", mayConflict: true) {
+        let ok = await perform("Continuing \(kind.title.lowercased())…", mayConflict: true) {
             try verifyDisplayedOperation()
             try await Git.run(arguments, in: directory)
         }
         if mergeState == nil { commitSubject = ""; commitDescription = "" }
-        showConflictsIfAny()
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func skipOperation() async {
         guard let kind = mergeState?.kind, let arguments = GitCommand.skipOperation(kind) else { return }
-        await perform("Skipping…", mayConflict: true) {
+        let ok = await perform("Skipping…", mayConflict: true) {
             try verifyDisplayedOperation()
             try await Git.run(arguments, in: directory)
         }
         if mergeState == nil { commitSubject = ""; commitDescription = "" }
-        showConflictsIfAny()
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func abortOperation() async {
         guard let kind = mergeState?.kind else { return }
-        guard confirm("Do you want to abort the \(kind.title.lowercased())?", "All uncommitted changes will be lost.",
-                      "Abort \(kind.title.lowercased())", destructive: true) else { return }
+        let expected = displayedOperation
+        guard await confirm("Do you want to abort the \(kind.title.lowercased())?", "All uncommitted changes will be lost.",
+                            "Abort \(kind.title.lowercased())", destructive: true) else { return }
         let aborted = await perform("Aborting \(kind.title.lowercased())…") {
-            try verifyDisplayedOperation()
+            try verifyDisplayedOperation(expected)
             try await Git.run(GitCommand.abortOperation(kind), in: directory)
         }
         if aborted { commitSubject = ""; commitDescription = "" }
@@ -252,20 +282,20 @@ extension RepositoryModel {
     }
 
     func cherryPick(_ commit: Commit, mainline: Int?, commitChanges: Bool, appendOrigin: Bool) async {
-        await perform("Cherry-picking \(commit.shortSHA)…", mayConflict: true) {
+        let ok = await perform("Cherry-picking \(commit.shortSHA)…", mayConflict: true) {
             try await Git.run(GitCommand.cherryPick(commit.sha, mainline: mainline, commit: commitChanges, appendOrigin: appendOrigin),
                               in: directory)
         }
-        if !commitChanges { section = .changes }
-        showConflictsIfAny()
+        if ok, !commitChanges { section = .changes }
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func revert(_ commit: Commit, mainline: Int?, commitChanges: Bool) async {
-        await perform("Reverting \(commit.shortSHA)…", mayConflict: true) {
+        let ok = await perform("Reverting \(commit.shortSHA)…", mayConflict: true) {
             try await Git.run(GitCommand.revert(commit.sha, mainline: mainline, commit: commitChanges), in: directory)
         }
-        if !commitChanges { section = .changes }
-        showConflictsIfAny()
+        if ok, !commitChanges { section = .changes }
+        if ok || enteredConflict { showConflictsIfAny() }
     }
 
     func copySHA(_ commit: Commit) { copy(commit.sha) }
@@ -289,6 +319,14 @@ extension RepositoryModel {
                                          in: directory, readOnly: true)
             copy(info.text)
         } catch { failure = Failure(title: "Copy Commit Info", message: error.localizedDescription) }
+    }
+
+    /// 完整的提交说明（标题和正文）。
+    func copyCommitMessage(_ commit: Commit) async {
+        do {
+            let message = try await Git.run(["show", "-s", "--no-show-signature", "--format=%B", commit.sha, "--"], in: directory, readOnly: true)
+            copy(message.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch { failure = Failure(title: "Copy Commit Message", message: error.localizedDescription) }
     }
 
     func savePatch(_ commit: Commit) {
@@ -318,11 +356,11 @@ extension RepositoryModel {
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
-            await perform("Applying patch…") {
+            let ok = await perform("Applying patch…") {
                 let text = try String(contentsOf: url, encoding: .utf8)
                 try await Git.run(GitCommand.applyPatch, in: directory, input: text)
             }
-            section = .changes
+            if ok { section = .changes }
         }
     }
 
@@ -350,10 +388,12 @@ extension RepositoryModel {
     }
 
     func applyStash(_ stash: StashEntry, deleteAfterApplying: Bool) async {
-        await perform("Applying stash…", mayConflict: true) {
+        let ok = await perform("Applying stash…", mayConflict: true) {
+            try await stash.verify(in: directory)
             try await Git.run(deleteAfterApplying ? GitCommand.stashPop(stash.ref) : GitCommand.stashApply(stash.ref),
                               in: directory)
         }
+        guard ok || enteredConflict else { return }
         section = .changes
         showConflictsIfAny()
     }
@@ -365,8 +405,9 @@ extension RepositoryModel {
     }
 
     func deleteStash(_ stash: StashEntry) async {
-        guard confirm("Delete stash '\(stash.title)'?", "The stashed changes will be lost.", "Delete", destructive: true) else { return }
+        guard await confirm("Delete stash '\(stash.title)'?", "The stashed changes will be lost.", "Delete", destructive: true) else { return }
         await perform("Deleting stash…") {
+            try await stash.verify(in: directory)
             try await Git.run(GitCommand.stashDrop(stash.ref), in: directory)
         }
     }
@@ -381,7 +422,7 @@ extension RepositoryModel {
         } else {
             currentURL = nil
         }
-        await perform(original == nil ? "Adding remote \(name)…" : "Saving remote \(name)…") {
+        await perform(original == nil ? "Adding remote \(name)…" : "Saving remote \(name)…", cancellable: original == nil) {
             guard let original else {
                 try await Git.run(GitCommand.addRemote(name, url: url), in: directory)
                 try await Git.run(GitCommand.fetch(remote: name), in: directory)
@@ -398,8 +439,8 @@ extension RepositoryModel {
     }
 
     func deleteRemote(_ name: String) async {
-        guard confirm("Delete remote '\(name)'?", "Its remote-tracking branches will be removed too.", "Delete",
-                      destructive: true) else { return }
+        guard await confirm("Delete remote '\(name)'?", "Its remote-tracking branches will be removed too.", "Delete",
+                            destructive: true) else { return }
         await perform("Deleting remote \(name)…") {
             try await Git.run(GitCommand.removeRemote(name), in: directory)
         }
@@ -409,9 +450,12 @@ extension RepositoryModel {
 
     /// Discard Changes…（未暂存）：已跟踪文件恢复为暂存区版本，未跟踪文件移到废纸篓。
     func discard(_ files: [FileChange]) async {
-        let targets = files.filter { !$0.staged && $0.kind != .conflicted }
-        guard !targets.isEmpty, confirm("Do you want to discard all your changes in the selected files?",
-                                        "All uncommitted changes will be lost.", "Discard", destructive: true) else { return }
+        let selected = files.filter { !$0.staged && $0.kind != .conflicted }
+        guard !selected.isEmpty, await confirm("Do you want to discard all your changes in the selected files?",
+                                               "All uncommitted changes will be lost.", "Discard", destructive: true) else { return }
+        // 确认期间已暂存或状态变了的文件不再处理，例如刚加入暂存区的新文件不该移到废纸篓。
+        let current = Set(status.unstaged), targets = selected.filter(current.contains)
+        guard !targets.isEmpty else { return }
         let untracked = targets.filter { $0.kind == .untracked }
         let tracked = targets.filter { $0.kind != .untracked }.map(\.path)
         await perform("Discarding changes…") {
@@ -535,15 +579,12 @@ extension RepositoryModel {
         AppDelegate.shared.open(OpenRequest(paths: [worktree.path], placement: .currentWindow), into: window)
     }
 
-    func copyPath(_ worktree: Worktree) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(worktree.path, forType: .string)
-    }
+    func copyPath(_ worktree: Worktree) { copy(worktree.path) }
 
     /// Delete worktree：确认后 `git worktree remove`；有未提交改动时再次确认后强制删除。打开着的同一工作树标签会关闭。
     func deleteWorktree(_ worktree: Worktree) async {
-        guard confirmWorktree("Delete worktree '\(worktree.name)'", "Do you want to delete worktree '\(worktree.path)'?", "Delete")
-        else { return }
+        guard await confirm("Delete worktree '\(worktree.name)'", "Do you want to delete worktree '\(worktree.path)'?", "Delete",
+                            destructive: true) else { return }
         var dirty = false
         await perform("Deleting worktree…") {
             do {
@@ -553,8 +594,8 @@ extension RepositoryModel {
             }
         }
         if dirty {
-            guard confirmWorktree("Worktree '\(worktree.name)' contains modified or untracked files.",
-                                  "Deleting it will lose these changes.", "Delete anyway") else { return }
+            guard await confirm("Worktree '\(worktree.name)' contains modified or untracked files.",
+                                "Deleting it will lose these changes.", "Delete anyway", destructive: true) else { return }
             await perform("Deleting worktree…") {
                 try await Git.run(GitCommand.removeWorktree(path: worktree.path, force: true), in: directory)
             }
@@ -562,22 +603,12 @@ extension RepositoryModel {
         if !FileManager.default.fileExists(atPath: worktree.path) {
             let path = Self.canonical(worktree.path)
             for controller in WorkspaceWindowController.all {
-                for repo in controller.workspace.repositories where Self.canonical(repo.directory.path) == path {
-                    controller.workspace.close(repo.id)
-                }
-                if controller.workspace.repositories.isEmpty { controller.window?.performClose(nil) }
+                let removed = controller.workspace.repositories.filter { Self.canonical($0.directory.path) == path }
+                // 目录已删除，工作区里也不再保留它。
+                for repo in removed { controller.workspace.close(repo.id) }
+                if !removed.isEmpty, controller.workspace.repositories.isEmpty { controller.window?.performClose(nil) }
             }
         }
-    }
-
-    private func confirmWorktree(_ title: String, _ message: String, _ action: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: action)
-        alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.hasDestructiveAction = true
-        return alert.runModal() == .alertFirstButtonReturn
     }
 }
 
@@ -585,8 +616,8 @@ extension RepositoryModel {
     func discardPatch(_ patch: WorkingPatch, from source: FileDiffSource, options: DiffDisplayOptions) async {
         guard selectedChange == source.file, !isBusy, !source.file.staged else { return }
         let scope = patch.lineCount.map { "\($0) selected line(s)" } ?? "the selected hunk"
-        guard confirm("Discard " + scope + "?", "This removes these changes from " + source.file.path + " in the working tree.",
-                      "Discard Changes", destructive: true) else { return }
+        guard await confirm("Discard " + scope + "?", "This removes these changes from " + source.file.path + " in the working tree.",
+                            "Discard Changes", destructive: true) else { return }
         await perform("Discarding changes…") {
             try await source.discard(patch, options: options)
         }

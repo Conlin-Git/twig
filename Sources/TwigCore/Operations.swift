@@ -369,6 +369,18 @@ public enum StashParser {
 
 /// Git 的 files 后端通过 ref 锁串行化 stash 的存取和 reflog 清理。
 /// 原地更新一条 reflog 的说明，保留所有对象、次序与记录元数据。
+extension StashEntry {
+    /// stash@{n} 会随新的储藏移位，列表又由所有工作树共用。按序号操作前确认它仍指向选中的那一份。
+    public func verify(in directory: URL) async throws {
+        let current = try await Git.run(["rev-parse", "--verify", "--quiet", ref], in: directory, readOnly: true, allowedStatus: [0, 1, 128])
+        guard current.text.trimmingCharacters(in: .whitespacesAndNewlines) == sha else {
+            throw NSError(domain: "Twig.Stash", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "The stash list changed. Refresh and choose the stash again."
+            ])
+        }
+    }
+}
+
 public enum StashRename {
     private static func error(_ text: String) -> NSError {
         NSError(domain: "Twig.Stash", code: 1, userInfo: [NSLocalizedDescriptionKey: text])

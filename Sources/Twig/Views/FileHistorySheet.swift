@@ -53,7 +53,17 @@ struct FileHistorySheet: View {
                         Button("Load Earlier Revisions") { limit += 100 }.disabled(loading)
                     }
                 }
-                .listStyle(.sidebar).frame(minWidth: 190, idealWidth: 240)
+                .listStyle(.sidebar)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let entry = entries.first(where: { ids.contains($0.id) }) {
+                        Button("Copy Commit SHA") { Clipboard.copy(entry.id) }
+                        Button("Copy Subject") { Clipboard.copy(entry.subject) }
+                        Divider()
+                        CopyPathButtons(paths: [entry.file.path], directory: repo.directory)
+                    }
+                }
+                .copyable { selection }
+                .frame(minWidth: 190, idealWidth: 240)
                 Group {
                     if let entry = entries.first(where: { $0.id == selection }) {
                         if blame {
@@ -76,7 +86,7 @@ struct FileHistorySheet: View {
             }
             Divider()
             HStack {
-                if let error, !entries.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                if let error, !entries.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled) }
                 Spacer()
                 Button("Show Commit") {
                     if let selection { dismiss(); repo.revealCommit(selection) }
@@ -119,24 +129,11 @@ private struct LineAttributionView: View {
         VStack(spacing: 0) {
             if loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if lines.isEmpty {
-                Text(error ?? "Empty file").foregroundStyle(.secondary)
+                Text(error ?? "Empty file").foregroundStyle(.secondary).textSelection(.enabled)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).padding()
             } else {
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(lines) { line in
-                            HStack(spacing: 8) {
-                                Button(String(line.sha.prefix(8))) { reveal(line.sha) }
-                                    .buttonStyle(.link).help("Show introducing commit")
-                                Text(line.author).lineLimit(1).frame(width: 95, alignment: .leading)
-                                Text(String(line.id)).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                                Text(verbatim: line.text).textSelection(.enabled)
-                            }
-                            .font(.system(size: 11, design: .monospaced))
-                        }
-                    }.padding(8)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                BlamePane(lines: lines, reveal: reveal)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if start > 1 || hasMore {
                 Divider()
@@ -163,5 +160,67 @@ private struct LineAttributionView: View {
             }
             loading = false
         }
+    }
+}
+
+/// 左侧固定显示来源提交、作者和行号，正文可以跨行选取、复制和查找。
+private struct BlamePane: NSViewRepresentable {
+    let lines: [FileHistory.Line]
+    let reveal: (String) -> Void
+
+    func makeNSView(context: Context) -> CodePane {
+        let pane = CodePane(gutter: BlameGutter())
+        pane.text.codeFont = BlameGutter.font
+        return pane
+    }
+
+    func updateNSView(_ pane: CodePane, context: Context) {
+        guard let gutter = pane.gutter as? BlameGutter else { return }
+        gutter.reveal = reveal
+        guard gutter.lines.map(\.id) != lines.map(\.id) || gutter.lines.map(\.text) != lines.map(\.text) else { return }
+        gutter.lines = lines
+        let widest = lines.map { $0.text.replacingOccurrences(of: "\t", with: "    ").codeWidth(BlameGutter.font) }.max() ?? 0
+        pane.setRows(lines.map { CodeRow(text: $0.text.hasSuffix("\r") ? String($0.text.dropLast()) : $0.text) },
+                     textWidth: ceil(widest) + 2, wraps: false, leading: 8, trailing: 8, lineInset: 1.5)
+        pane.text.setAccessibilityLabel("Line authors")
+    }
+}
+
+private final class BlameGutter: CodeGutter {
+    var lines: [FileHistory.Line] = [] { didSet { needsDisplay = true; window?.invalidateCursorRects(for: self) } }
+    var reveal: ((String) -> Void)?
+    static let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private static let shaWidth: CGFloat = 55, authorX: CGFloat = 71, authorWidth: CGFloat = 95
+    override var width: CGFloat { 216 }
+
+    override func draw(row: Int, in rect: NSRect) {
+        guard lines.indices.contains(row) else { return }
+        let line = lines[row], y = rect.minY + 1.5
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        func text(_ value: String, _ color: NSColor, x: CGFloat, width: CGFloat) {
+            (value as NSString).draw(in: NSRect(x: x, y: y, width: width, height: 15),
+                                     withAttributes: [.font: Self.font, .foregroundColor: color, .paragraphStyle: style])
+        }
+        text(String(line.sha.prefix(8)), .linkColor, x: 8, width: Self.shaWidth)
+        text(line.author, .labelColor, x: Self.authorX, width: Self.authorWidth)
+        Self.number(line.id, font: Self.font, right: Self.authorX + Self.authorWidth + 8 + 42, y: y)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(NSRect(x: 8, y: 0, width: Self.shaWidth, height: bounds.height), cursor: .pointingHand)
+    }
+
+    /// 点来源提交的短 SHA 跳到该提交。
+    override func mouseDown(with event: NSEvent) {
+        let x = convert(event.locationInWindow, from: nil).x
+        if x >= 8, x <= 8 + Self.shaWidth, let row = row(at: event), lines.indices.contains(row) { reveal?(lines[row].sha) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let menu = super.menu(for: event), let row = row(at: event), lines.indices.contains(row) else { return nil }
+        let sha = lines[row].sha
+        menu.addItem(MenuAction("Copy Commit SHA") { Clipboard.copy(sha) })
+        return menu
     }
 }

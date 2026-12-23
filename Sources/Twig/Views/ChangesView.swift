@@ -8,6 +8,7 @@ struct ChangesView: View {
     @ObservedObject var selection: ChangeSignal
 
     @State private var pathFilter = ""
+    @FocusState private var composer: CommitComposer.Field?
     @AppStorage("Twig.changes.flatPaths") private var flatPaths = false
 
     var body: some View {
@@ -18,6 +19,7 @@ struct ChangesView: View {
                     TextField("Filter paths", text: $pathFilter)
                         .textFieldStyle(.plain)
                         .accessibilityLabel("Filter changed paths")
+                        .onExitCommand { pathFilter = "" }
                     if !pathFilter.isEmpty {
                         Button { pathFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain).accessibilityLabel("Clear path filter")
@@ -42,29 +44,29 @@ struct ChangesView: View {
             .frame(minWidth: 240, idealWidth: 330, maxWidth: 440)
 
             VStack(spacing: 0) {
-                DiffHeader(file: repo.selectedChange)
+                DiffHeader(file: repo.selectedChange, directory: repo.directory)
                 Divider()
                 if let file = repo.selectedChange, file.kind == .conflicted {
                     ConflictView(repo: repo, file: file).id(file.id)
                 } else {
-                    DiffView(lines: repo.changeDiff, source: repo.changeDiffSource,
+                    DiffView(lines: repo.changeDiff, error: repo.changeDiffError, retry: repo.reloadChangeDiff, source: repo.changeDiffSource,
                              placeholder: repo.status.isEmpty ? "No local changes" : "Select a file to view changes",
-                             transferHunk: repo.isBusy ? nil : { source, hunk, options in
+                             busy: repo.isBusy, transferHunk: { source, hunk, options in
                                  Task {
-                                     guard repo.selectedChange == source.file else { return }
+                                     guard !repo.isBusy, repo.selectedChange == source.file else { return }
                                      let action = source.file.staged ? "Unstaging" : "Staging"
                                      let target = hunk.lineCount.map { "\($0) lines" } ?? "hunk"
                                      await repo.perform(action + " " + target + "…") {
                                          try await source.transfer(hunk, options: options)
                                      }
                                  }
-                             }, discardHunk: repo.isBusy ? nil : { source, patch, options in
+                             }, discardHunk: { source, patch, options in
                                  Task { await repo.discardPatch(patch, from: source, options: options) }
                              })
                         .id(repo.selectedChange?.id)
                 }
                 Divider()
-                CommitComposer(repo: repo)
+                CommitComposer(repo: repo, focus: $composer)
             }
             .frame(minWidth: 360, maxWidth: .infinity)
         }
@@ -81,17 +83,25 @@ struct FileListPane: View {
 
     @State private var quickLook: FileChange?
     @State private var prepared: (request: WorkingFileDisplay, rows: [FileTreeRow], matches: [FileChange])?
+    /// 过滤时收起的文件夹。过滤结果总是先全部展开，与平时的折叠状态互不影响。
+    @State private var collapsedMatches: Set<String> = []
+    /// 列表里选中的文件夹，按钮对其中的文件生效。
+    @State private var folder: String?
     private var files: [FileChange] { staged ? repo.status.staged : repo.status.unstaged }
+    private var version: Int { staged ? repo.stagedRowsVersion : repo.unstagedRowsVersion }
     private var display: WorkingFileDisplay {
-        WorkingFileDisplay(version: staged ? repo.stagedRowsVersion : repo.unstagedRowsVersion, filter: pathFilter, flat: flatPaths)
+        WorkingFileDisplay(version: version, filter: pathFilter, flat: flatPaths, collapsed: pathFilter.isEmpty ? [] : collapsedMatches)
     }
 
     var body: some View {
         let request = display
-        let result = prepared?.request == request ? prepared : nil
-        let ready = !request.custom || result != nil
-        let matches = pathFilter.isEmpty ? files : result?.matches ?? []
-        let selected = repo.status.selected(repo.selectedChangeIDs, staged: staged)
+        let ready = !request.custom || prepared?.request == request
+        // 新结果算好之前继续显示上一次的，列表不会先清空再出现。
+        let tree = (request: WorkingFileDisplay(version: version, filter: "", flat: false), rows: staged ? repo.stagedRows : repo.unstagedRows)
+        let shown = request.custom ? prepared.map { (request: $0.request, rows: $0.rows) } ?? tree : tree
+        let matches = pathFilter.isEmpty ? files : prepared?.matches ?? []
+        let selected = folder.map { folder in files.filter { $0.path.hasPrefix(folder + "/") } }
+            ?? repo.status.selected(repo.selectedChangeIDs, staged: staged)
         let targets = pathFilter.isEmpty ? selected : FileTree.matchingFiles(selected, query: pathFilter)
         let verb = staged ? "Unstage" : "Stage"
         let button = !targets.isEmpty ? verb : pathFilter.isEmpty ? verb + " All" : verb + " Matches"
@@ -110,8 +120,8 @@ struct FileListPane: View {
                 .disabled(!ready || matches.isEmpty || repo.isBusy)
             }
             Divider()
-            let rows = request.custom ? result?.rows ?? [] : staged ? repo.stagedRows : repo.unstagedRows
-            ChangeFileTable(repo: repo, staged: staged, display: request, ready: ready, rows: rows, preview: { quickLook = $0 })
+            ChangeFileTable(repo: repo, staged: staged, display: shown.request, rows: shown.rows, preview: { quickLook = $0 },
+                            toggleFolder: toggle, selectFolder: { folder = $0 })
                 .background(Palette.localChangesList)
                 .overlay {
                     if ready, !pathFilter.isEmpty, matches.isEmpty {
@@ -123,19 +133,23 @@ struct FileListPane: View {
         .sheet(item: $quickLook) { file in
             FileDiffQuickLook(source: FileDiffSource(file, scope: .changes, in: repo.directory))
         }
+        .onChange(of: pathFilter) { _, _ in collapsedMatches = [] }
         .task(id: request) {
             guard request.custom else { prepared = nil; return }
             let input = files
-            let prefix = staged ? "S|" : "U|"
-            let collapsed = Set(repo.collapsedFolders.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(2)) })
             let task = Task.detached {
                 let matches = FileTree.matchingFiles(input, query: request.filter)
                 let rows = FileTree.displayRows(matches, matching: "", flat: request.flat)
-                return (rows: request.flat ? rows : FileTree.visibleRows(rows, collapsed: collapsed), matches: matches)
+                return (rows: request.flat ? rows : FileTree.visibleRows(rows, collapsed: request.collapsed), matches: matches)
             }
             let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
             if !Task.isCancelled { prepared = (request, result.rows, result.matches) }
         }
+    }
+
+    private func toggle(_ path: String) {
+        guard pathFilter.isEmpty else { collapsedMatches.formSymmetricDifference([path]); return }
+        repo.collapsedFolders.formSymmetricDifference([(staged ? "S|" : "U|") + path])
     }
 }
 
@@ -187,12 +201,20 @@ struct FileTreeRowView: View {
 }
 
 struct CommitComposer: View {
+    enum Field { case subject, description }
     @ObservedObject var repo: RepositoryModel
-    @FocusState private var focused: Bool
+    let focus: FocusState<Field?>.Binding
 
     private var canCommit: Bool {
-        !repo.isBusy && !repo.commitSubject.trimmingCharacters(in: .whitespaces).isEmpty
+        !repo.isBusy && !repo.commitSubject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (repo.amend || repo.isMerging || !repo.status.staged.isEmpty)
+    }
+
+    /// ⌘↩ 在整个窗口内有效，但正在别的输入框（路径过滤、分支过滤、搜索）里打字时不提交。
+    private func commit() {
+        if NSApp.currentEvent?.type == .keyDown, focus.wrappedValue == nil,
+           (NSApp.keyWindow?.firstResponder as? NSTextView)?.isFieldEditor == true { NSSound.beep(); return }
+        Task { await repo.commit() }
     }
 
     var body: some View {
@@ -201,11 +223,14 @@ struct CommitComposer: View {
             VStack(spacing: 0) {
                 TextField("Commit subject", text: $repo.commitSubject)
                     .textFieldStyle(.plain)
+                    .focused(focus, equals: .subject)
+                    .onSubmit { focus.wrappedValue = .description }
                     .padding(.horizontal, 6)
                     .frame(height: 22)
                 Divider()
                 TextField("Description", text: $repo.commitDescription, axis: .vertical)
                     .textFieldStyle(.plain)
+                    .focused(focus, equals: .description)
                     .lineLimit(1...8)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
@@ -220,7 +245,7 @@ struct CommitComposer: View {
                     .disabled(!repo.hasHEAD)
                 RecentCommitMessagesButton(repo: repo)
                 Spacer()
-                Button(repo.amend ? "Amend" : "Commit") { Task { await repo.commit() } }
+                Button(repo.amend ? "Amend" : "Commit", action: commit)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canCommit)
                     .frame(minWidth: 72)

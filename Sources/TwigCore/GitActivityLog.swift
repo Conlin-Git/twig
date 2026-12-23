@@ -14,8 +14,12 @@ public final class GitActivityLog: @unchecked Sendable {
     public func transcript(endingWith error: Error?) -> String {
         let history = text
         guard let error else { return history }
+        // 命令输出已经在记录末尾时，只补上哪条命令以什么退出码失败。
+        if let git = error as? GitError {
+            let output = Self.clean(String(git.output.prefix(2048)))
+            if !output.isEmpty, history.hasSuffix(output) { return history + "\n\n(" + git.summary + ")" }
+        }
         let detail = Self.clean(String(error.localizedDescription.prefix(4096)))
-        if history.hasSuffix(detail) { return history }
         return [history, detail].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
@@ -25,10 +29,7 @@ public final class GitActivityLog: @unchecked Sendable {
     }
 
     func append(arguments: [String], result: GitOutput, readOnly: Bool) {
-        var args = arguments[...]
-        while let first = args.first, first.hasPrefix("-") {
-            args = args.dropFirst(first == "-c" ? 2 : 1)
-        }
+        let args = Git.subcommand(arguments)
         guard let command = args.first else { return }
         // These operations supply ref names and switches. Other commands can include a message or config value.
         let visible = ["fetch", "push", "pull", "checkout", "switch", "rebase", "merge"].contains(command)

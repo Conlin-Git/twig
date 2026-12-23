@@ -74,6 +74,7 @@ struct RepositoryManagerSidebar: View {
         .contextMenu {
             Button("Open") { onOpen(path) }
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+            Button("Copy Path") { Clipboard.copy(path) }
             Divider()
             Button("Remove from List") { Recents.remove(path); paths = Recents.paths }
         }
@@ -93,6 +94,8 @@ struct SidebarView: View {
     @State private var pinnedExpanded = true
     @State private var stashesExpanded = true
     @State private var worktreesExpanded = true
+    /// 过滤期间手动收起的分组；改变过滤词后重新展开。
+    @State private var collapsedMatches: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -104,10 +107,7 @@ struct SidebarView: View {
                 Spacer()
                 Menu {
                     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([repo.directory]) }
-                    Button("Copy Path") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(repo.directory.path, forType: .string)
-                    }
+                    Button("Copy Path") { Clipboard.copy(repo.directory.path) }
                     Divider()
                     Button("Refresh") { Task { await repo.refresh() } }
                 } label: {
@@ -147,7 +147,7 @@ struct SidebarView: View {
             Divider()
 
             if searching {
-                HistorySearchSidebar(repo: repo, selection: repo.historySelectionSignal)
+                HistorySearchSidebar(repo: repo, selection: repo.historySelectionSignal, search: repo.commitSearch)
             } else {
                 branchFilter
                 refList
@@ -174,6 +174,8 @@ struct SidebarView: View {
             Image(systemName: "magnifyingglass").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
             TextField("Filter", text: $repo.branchFilter)
                 .textFieldStyle(.plain)
+                .onExitCommand { repo.branchFilter = "" }
+                .onChange(of: repo.branchFilter) { _, _ in collapsedMatches = [] }
             if !repo.branchFilter.isEmpty {
                 Button { repo.branchFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain)
@@ -213,26 +215,40 @@ struct SidebarView: View {
 
     private var refList: some View {
         let filter = repo.branchFilter.trimmingCharacters(in: .whitespaces)
-        return List(selection: Binding(get: { repo.sidebarSelection }, set: select)) {
-            let pins = repo.referencePreferences.pinned.filter { id in
-                let name = ref(id)?.name ?? tag(id)?.name
-                return name.map { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) } ?? false
-            }
+        func matches(_ name: String) -> Bool { filter.isEmpty || name.localizedCaseInsensitiveContains(filter) }
+        let pins = repo.referencePreferences.pinned.filter { id in (ref(id)?.name ?? tag(id)?.name).map(matches) ?? false }
+        let worktrees = repo.otherWorktrees
+        let shownWorktrees = worktrees.filter { matches($0.name) }
+        let tags = filter.isEmpty ? repo.tags : repo.tags.filter { matches($0.name) }
+        let stashes = repo.stashes.filter { matches($0.message) }
+        let submodules = repo.submodulePaths.filter(matches)
+        let branches = filter.isEmpty ? [] : repo.branches.filter { matches($0.name) }
+        let empty = !filter.isEmpty && pins.isEmpty && shownWorktrees.isEmpty && tags.isEmpty && stashes.isEmpty
+            && submodules.isEmpty && branches.isEmpty
+        /// 过滤时临时展开有匹配项的分组（包括默认收起的 Tags），不改变平时的展开状态。
+        func expanded(_ group: String, _ state: Binding<Bool>, hasMatches: Bool) -> Binding<Bool> {
+            guard !filter.isEmpty, hasMatches else { return state }
+            return Binding(get: { !collapsedMatches.contains(group) },
+                           set: { if $0 { collapsedMatches.remove(group) } else { collapsedMatches.insert(group) } })
+        }
+        // 列表刷新时可能用同一个值回调，不应因此切换视图；再次点击已选中的行由 clickTarget 处理。
+        return List(selection: Binding(get: { repo.sidebarSelection }, set: { if $0 != repo.sidebarSelection { select($0) } })) {
             if !pins.isEmpty {
-                DisclosureGroup(isExpanded: $pinnedExpanded) {
+                DisclosureGroup(isExpanded: expanded("Pinned", $pinnedExpanded, hasMatches: true)) {
                     ForEach(pins, id: \.self) { id in
                         Label(ref(id)?.name ?? tag(id)?.name ?? id, systemImage: tag(id) == nil ? "arrow.triangle.branch" : "tag")
-                            .lineLimit(1).tag("pin:" + id)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .overlay { clickTarget("pin:" + id) }
+                            .tag("pin:" + id)
                     }
                 } label: { groupTitle("Pinned") }
             }
             // 与 Fork 一致：分组标题是加粗的普通行，展开箭头在左侧。
             // 与 Fork 一致：有其他工作树时，Worktrees 分组排在最前面。
-            if !repo.otherWorktrees.isEmpty {
-                DisclosureGroup(isExpanded: $worktreesExpanded) {
-                    ForEach(repo.otherWorktrees.filter { filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) }) {
-                        WorktreeRow(worktree: $0).tag("wt:" + $0.path)
-                    }
+            if !worktrees.isEmpty {
+                DisclosureGroup(isExpanded: expanded("Worktrees", $worktreesExpanded, hasMatches: !shownWorktrees.isEmpty)) {
+                    ForEach(shownWorktrees) { WorktreeRow(worktree: $0).tag("wt:" + $0.path) }
                 } label: { groupTitle("Worktrees") }
             }
             if filter.isEmpty {
@@ -242,45 +258,33 @@ struct SidebarView: View {
                 DisclosureGroup(isExpanded: $remotesExpanded) {
                     ForEach(repo.remoteBranchTree) { BranchNodeView(node: $0, repo: repo, sidebar: sidebar) }
                 } label: { groupTitle("Remotes").contextMenu { Button("Add New Remote…") { repo.sheet = .remote(nil) } } }
-                DisclosureGroup(isExpanded: $tagsExpanded) {
-                    ForEach(repo.tags) { TagRow(tag: $0).tag($0.id) }
-                } label: { groupTitle("Tags") }
-                DisclosureGroup(isExpanded: $stashesExpanded) {
-                    ForEach(repo.stashes) { StashRow(stash: $0).tag("stash:" + $0.sha) }
-                } label: {
-                    groupTitle("Stashes").contextMenu {
-                        Button("Save Stash…") { repo.sheet = .saveStash([]) }.disabled(repo.status.isEmpty || repo.isBusy)
-                    }
-                }
             } else {
-                let matches = repo.branches.filter { $0.name.localizedCaseInsensitiveContains(filter) }
-                DisclosureGroup(isExpanded: $branchesExpanded) {
-                    ForEach(matches.filter { !$0.isRemote }) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
+                let local = branches.filter { !$0.isRemote }, remote = branches.filter(\.isRemote)
+                DisclosureGroup(isExpanded: expanded("Branches", $branchesExpanded, hasMatches: !local.isEmpty)) {
+                    ForEach(local) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
                 } label: { groupTitle("Branches") }
-                DisclosureGroup(isExpanded: $remotesExpanded) {
-                    ForEach(matches.filter(\.isRemote)) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
+                DisclosureGroup(isExpanded: expanded("Remotes", $remotesExpanded, hasMatches: !remote.isEmpty)) {
+                    ForEach(remote) { BranchRow(ref: $0, title: $0.name, repo: repo).tag($0.fullName) }
                 } label: { groupTitle("Remotes") }
-                DisclosureGroup(isExpanded: $tagsExpanded) {
-                    ForEach(repo.tags.filter { $0.name.localizedCaseInsensitiveContains(filter) }) { TagRow(tag: $0).tag($0.id) }
-                } label: { groupTitle("Tags") }
-                DisclosureGroup(isExpanded: $stashesExpanded) {
-                    ForEach(repo.stashes.filter { $0.message.localizedCaseInsensitiveContains(filter) }) {
-                        StashRow(stash: $0).tag("stash:" + $0.sha)
-                    }
-                } label: { groupTitle("Stashes") }
             }
-            DisclosureGroup(isExpanded: $submodulesExpanded) {
-                ForEach(repo.submodulePaths.filter { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) }, id: \.self) { path in
-                    let folder = repo.directory.appendingPathComponent(path)
-                    Button {
-                        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) else {
-                            repo.failure = .init(title: "Open Submodule", message: "The submodule has not been initialized.")
-                            return
-                        }
-                        AppDelegate.shared.open(OpenRequest(paths: [folder.path], placement: .currentWindow))
-                    } label: { Label(path, systemImage: "shippingbox") }.buttonStyle(.plain)
+            DisclosureGroup(isExpanded: expanded("Tags", $tagsExpanded, hasMatches: !tags.isEmpty)) {
+                ForEach(tags) { tag in TagRow(tag: tag).overlay { clickTarget(tag.id) }.tag(tag.id) }
+            } label: { groupTitle("Tags") }
+            DisclosureGroup(isExpanded: expanded("Stashes", $stashesExpanded, hasMatches: !stashes.isEmpty)) {
+                ForEach(stashes) { stash in StashRow(stash: stash).overlay { clickTarget("stash:" + stash.sha) }.tag("stash:" + stash.sha) }
+            } label: {
+                groupTitle("Stashes").contextMenu {
+                    Button("Save Stash…") { repo.sheet = .saveStash([]) }.disabled(repo.status.isEmpty || repo.isBusy)
+                }
+            }
+            DisclosureGroup(isExpanded: expanded("Submodules", $submodulesExpanded, hasMatches: !submodules.isEmpty)) {
+                ForEach(submodules, id: \.self) { path in
+                    Label(path, systemImage: "shippingbox").lineLimit(1).truncationMode(.middle).help(path).tag("sub:" + path)
                 }
             } label: { groupTitle("Submodules") }
+        }
+        .overlay {
+            if empty { Text("No matching items").font(.callout).foregroundStyle(.secondary).allowsHitTesting(false) }
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
@@ -305,16 +309,59 @@ struct SidebarView: View {
                 Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
                 Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
                 Button("Delete '\(stash.title)'…") { Task { await repo.deleteStash(stash) } }.disabled(repo.isBusy)
+                Divider()
+                Button("Copy Stash Message") { Clipboard.copy(stash.title) }
+                Button("Copy Stash Name") { Clipboard.copy(stash.ref) }
+                Button("Copy Stash SHA") { Clipboard.copy(stash.sha) }
+            } else if let path = submodule(ids.first) {
+                let folder = repo.directory.appendingPathComponent(path)
+                Button("Open '\((path as NSString).lastPathComponent)'") { openSubmodule(path) }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+                    .disabled(!FileManager.default.fileExists(atPath: folder.path))
+                Divider()
+                CopyPathButtons(paths: [path], directory: repo.directory)
             }
         } primaryAction: { ids in
-            if let ref = ref(ids.first) {
-                Task { await repo.checkout(ref, openExistingWorktree: true) }
-            } else if let stash = stash(ids.first) {
-                repo.sheet = .applyStash(stash)
-            } else if let worktree = worktree(ids.first), !worktree.isPrunable {
-                repo.openWorktree(worktree)
-            }
+            activate(ids.first)
         }
+    }
+
+    /// 双击或按回车：检出分支、定位标签、应用储藏、打开工作树或子模块。
+    private func activate(_ id: String?) {
+        if let ref = ref(id) {
+            Task { await repo.checkout(ref, openExistingWorktree: true) }
+        } else if let tag = tag(id) {
+            repo.reveal(tag)
+        } else if let stash = stash(id) {
+            repo.sheet = .applyStash(stash)
+        } else if let worktree = worktree(id), !worktree.isPrunable {
+            repo.openWorktree(worktree)
+        } else if let path = submodule(id) {
+            openSubmodule(path)
+        }
+    }
+
+    /// 已选中的行再次点击时列表选区不变，由点击直接切回对应视图。
+    private func clickTarget(_ id: String) -> some View {
+        RowClickTarget(reference: id) { count in
+            if count == 1 { select(id) } else if count == 2 { activate(id) }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func submodule(_ id: String?) -> String? {
+        guard let id, id.hasPrefix("sub:") else { return nil }
+        return String(id.dropFirst(4))
+    }
+
+    private func openSubmodule(_ path: String) {
+        let folder = repo.directory.appendingPathComponent(path)
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) else {
+            repo.failure = .init(title: "Open Submodule", message: "The submodule has not been initialized.")
+            return
+        }
+        let window = WorkspaceWindowController.all.first { $0.workspace.repositories.contains { $0 === repo } }
+        AppDelegate.shared.open(OpenRequest(paths: [folder.path], placement: .currentWindow), into: window)
     }
 
     private func groupTitle(_ title: String) -> some View {
@@ -344,7 +391,6 @@ struct SidebarView: View {
     }
 
     private func select(_ id: String?) {
-        guard repo.sidebarSelection != id else { return }
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
         if let tag = tag(id) { repo.reveal(tag) }
@@ -394,16 +440,7 @@ struct BranchMenu: View {
         Button("New Tag…") { repo.sheet = .newTag(repo.target(ref)) }.disabled(busy)
         Divider()
         if ref.isRemote {
-            Button("Delete '\(ref.name)'…") {
-                let alert = NSAlert()
-                alert.messageText = "Delete remote branch '\(ref.name)'?"
-                alert.informativeText = "The branch will be deleted from the remote repository."
-                alert.addButton(withTitle: "Delete")
-                alert.addButton(withTitle: "Cancel")
-                alert.buttons.first?.hasDestructiveAction = true
-                guard alert.runModal() == .alertFirstButtonReturn else { return }
-                Task { await repo.deleteRemoteBranch(ref) }
-            }
+            Button("Delete '\(ref.name)'…") { Task { await repo.deleteRemoteBranch(ref) } }
             .disabled(busy)
         } else {
             Menu("Tracking") {
@@ -424,8 +461,7 @@ struct BranchMenu: View {
         ReferenceOptions(repo: repo, ref: ref.fullName)
         Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.target(ref)) }
         Button("Copy Branch Name") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(ref.isRemote ? ref.branchName : ref.name, forType: .string)
+            Clipboard.copy(ref.isRemote ? ref.branchName : ref.name)
         }
     }
 
@@ -461,10 +497,7 @@ struct TagMenu: View {
         Button("Show Only This Tag’s History") { repo.showHistory(of: tag.id, at: tag.sha) }
         ReferenceOptions(repo: repo, ref: tag.id)
         Button("Compare Revisions…") { repo.sheet = .compareRevisions(repo.target(tag)) }
-        Button("Copy Tag Name") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(tag.name, forType: .string)
-        }
+        Button("Copy Tag Name") { Clipboard.copy(tag.name) }
     }
 }
 
@@ -602,7 +635,7 @@ private struct BranchRow: View {
             }
             .contentShape(Rectangle())
             .overlay {
-                BranchClickTarget(reference: ref.fullName) { count in
+                RowClickTarget(reference: ref.fullName) { count in
                     if count == 2 {
                         Task { await repo.checkout(ref, openExistingWorktree: true) }
                     } else if count == 1 {
@@ -636,8 +669,9 @@ private struct BranchRow: View {
     }
 }
 
-/// List 的 primaryAction 使用当前选区。鼠标双击直接交给指针下的分支。
-private struct BranchClickTarget: NSViewRepresentable {
+/// 直接接收列表行上的单击和双击：List 的 primaryAction 使用当前选区，双击应交给指针下的那一行；
+/// 再次点击已选中的行，List 也不会通知选区变化。右键和 Control-单击仍交给列表。
+struct RowClickTarget: NSViewRepresentable {
     let reference: String
     let click: (Int) -> Void
 
@@ -648,6 +682,10 @@ private struct BranchClickTarget: NSViewRepresentable {
             if event.modifierFlags.contains(.control) {
                 super.mouseDown(with: event)
             } else {
+                // 点击后列表获得焦点，可以接着用方向键和回车。
+                var ancestor = superview
+                while let view = ancestor, !(view is NSTableView) { ancestor = view.superview }
+                if let ancestor { window?.makeFirstResponder(ancestor) }
                 click?(event.clickCount)
             }
         }
