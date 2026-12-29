@@ -36,7 +36,6 @@ final class RepositoryModel: ObservableObject, Identifiable {
         case cherryPick(Commit)
         case revert(Commit)
         case compare(Commit)
-        case fileHistory(path: String, revision: String, blame: Bool)
         case compareRevisions(Target?)
         case reflog
         case repositoryTool(RepositoryTool)
@@ -73,7 +72,6 @@ final class RepositoryModel: ObservableObject, Identifiable {
             case .revert(let commit): "revert:" + commit.sha
             case .compare(let commit): "compare:" + commit.sha
             case .compareRevisions(let target): "revisions:" + (target?.revision ?? "")
-            case .fileHistory(let path, let revision, let blame): "fileHistory:\(revision):\(blame):" + path
             case .reflog: "reflog"
             case .repositoryTool(let tool): "repositoryTool:" + tool.rawValue
             case .tagDetails(let tag): "tagdetails:" + tag.id
@@ -126,6 +124,8 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let mode: DetailMode
         let message: String
         let committer: String
+        let committerEmail: String
+        let committedAt: Date?
         let files: [FileChange]
         let expandedRows: [FileTreeRow]
         var rows: [FileTreeRow]
@@ -157,7 +157,10 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published private(set) var submodulePaths: [String] = []
     @Published private(set) var remotes: [String] = []
     @Published private(set) var tags: [TagRef] = []
-    @Published private(set) var stashes: [StashEntry] = []
+    @Published private(set) var stashes: [StashEntry] = [] {
+        didSet { stashesBySHA = Dictionary(stashes.map { ($0.sha, $0) }, uniquingKeysWith: { first, _ in first }) }
+    }
+    private(set) var stashesBySHA: [String: StashEntry] = [:]
     @Published private(set) var worktrees: [Worktree] = []
     @Published private(set) var headBranch: String?
     @Published private(set) var headSHA: String?
@@ -169,6 +172,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
     private(set) var changeDiffError: String?
     private(set) var changeDiffSource: FileDiffSource?
+    private(set) var changeDiffVersion = 0
     private(set) var changeDiff: [DiffLine] = [] { willSet { changeSelectionSignal.objectWillChange.send() } }
     @Published var collapsedFolders: Set<String> = [] {
         didSet {
@@ -197,7 +201,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     @Published var includeReflogHistory = false {
         didSet { if oldValue != includeReflogHistory { reloadCommitsForFilter(scrollTo: selectedCommitSHA) } }
     }
-    @Published var includeStashHistory = false {
+    @Published var includeStashHistory = true {
         didSet { if oldValue != includeStashHistory { reloadCommitsForFilter(scrollTo: selectedCommitSHA) } }
     }
     @Published var showTagBadges = true
@@ -287,6 +291,14 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     @Published var commitSubject = ""
+    @Published private(set) var focusCommitSubject = false
+
+    func composeCommit() {
+        section = .changes
+        focusCommitSubject = true
+    }
+
+    func didFocusCommitSubject() { focusCommitSubject = false }
     @Published var commitDescription = ""
     @Published var amend = false {
         didSet {
@@ -390,6 +402,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
     /// 标签或窗口关闭时在主线程停止文件监听和只读查询；进行中的 Git 写操作继续完成。
     func shutdown() {
         isShutDown = true
+        FileHistoryWindow.closeAll(for: self)
         isActive = false
         watcher?.stop()
         watcher = nil
@@ -421,6 +434,9 @@ final class RepositoryModel: ObservableObject, Identifiable {
     var localBranches: [BranchRef] { branches.filter { !$0.isRemote } }
     var isBusy: Bool { activity != nil }
     var hasHEAD: Bool { headSHA != nil }
+    var canQuickStash: Bool {
+        hasHEAD && !isBusy && !isMerging && status.all.contains { $0.kind != .untracked }
+    }
 
     // MARK: - 刷新
 
@@ -616,7 +632,6 @@ final class RepositoryModel: ObservableObject, Identifiable {
         if !loaded, batch == .all {
             loaded = true
             if let current = currentBranch { expandedNodes.formUnion(BranchTree.ancestorIDs(of: current)) }
-            expandedNodes.formUnion(remotes.prefix(1).map { "R:" + $0 })
         }
 
         let stashChanged = includeStashHistory && batch.contains(.stashes) && historyReferences != loadedHistoryRefs
@@ -643,7 +658,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
         let generation = historyGeneration, refs = historyReferences
         loadingHistory = true
         defer { if generation == historyGeneration { loadingHistory = false } }
-        var arguments = ["log", "--date-order", "-n", String(limit + (boundary == nil ? 1 : 2)), "-z", "--decorate=full", "--format=" + LogParser.format]
+        var arguments = ["log", "--topo-order", "-n", String(limit + (boundary == nil ? 1 : 2)), "-z", "--decorate=full", "--format=" + LogParser.format]
         if boundary != nil { arguments.append("--skip=\(loadedCommits.count - 1)") }
         if refs.firstParent { arguments.append("--first-parent") }
         if refs.includeReflog { arguments.append("--reflog") }
@@ -722,14 +737,34 @@ final class RepositoryModel: ObservableObject, Identifiable {
     private func applyCollapse(appending: Bool = false) async -> Bool {
         let all = loadedCommits, collapsed = collapsedMerges, head: Set<String> = headSHA.map { [$0] } ?? []
         let headSHA = headSHA, firstParent = firstParentOnly
+        let stashTips = Set(historyReferences.stashTips)
         let previousGraph = appending ? graph : []
         let previousWidth = graphWidth
         let (visible, positions, layout, onBranch) = await Task.detached(priority: .userInitiated) { () -> ([Commit], [String: Int], (rows: [GraphRow], width: Int), Set<String>?) in
-            let hidden = MergeCollapse.hiddenCommits(in: all, collapsed: collapsed, protected: head)
+            // stash 的第二、三个父节点是索引和未跟踪文件快照。保留另有引用指向的快照，
+            // 仅折叠储藏专有的边，原始提交和分页边界仍与 Git 的输出一致。
+            var hidden = Set<String>()
+            if !stashTips.isEmpty {
+                // 同一秒内保存的两份 stash 可能共用同一份 index 对象。
+                for commit in all where stashTips.contains(commit.sha) {
+                    hidden.formUnion(commit.parents.dropFirst())
+                }
+                hidden.subtract(head)
+                hidden.subtract(stashTips)
+                for commit in all {
+                    if !commit.refs.isEmpty { hidden.remove(commit.sha) }
+                    if stashTips.contains(commit.sha) {
+                        if let base = commit.parents.first { hidden.remove(base) }
+                    } else {
+                        hidden.subtract(commit.parents)
+                    }
+                }
+            }
+            hidden.formUnion(MergeCollapse.hiddenCommits(in: all, collapsed: collapsed, protected: head.union(stashTips)))
             var shown = MergeCollapse.visible(all, hiding: hidden)
-            if firstParent {
+            if firstParent || !stashTips.isEmpty {
                 shown = shown.map { commit in
-                    guard commit.parents.count > 1 else { return commit }
+                    guard commit.parents.count > 1, firstParent || stashTips.contains(commit.sha) else { return commit }
                     return Commit(sha: commit.sha, parents: Array(commit.parents.prefix(1)), author: commit.author,
                                   email: commit.email, date: commit.date, refs: commit.refs, subject: commit.subject,
                                   hasBody: commit.hasBody)
@@ -956,6 +991,7 @@ final class RepositoryModel: ObservableObject, Identifiable {
                 let lines = try await source.preview()
                 guard !Task.isCancelled else { return }
                 changeDiffSource = source
+                changeDiffVersion &+= 1
                 changeDiff = lines
             } catch {
                 guard !Task.isCancelled else { return }
@@ -996,22 +1032,30 @@ final class RepositoryModel: ObservableObject, Identifiable {
             }
             defer { slow.cancel() }
             var files: [FileChange] = [], rows: [FileTreeRow] = []
-            var message = commit.subject, committer = ""
+            var message = commit.subject, committer = "", committerEmail = ""
+            var committedAt: Date?
             do {
-                switch mode {
-                case .commit:
-                    let result = try await Git.run(["show", "-s", "--format=%B%x1f%cn%x1f%ct", commit.sha], in: dir, readOnly: true)
-                    let fields = result.text.components(separatedBy: "\u{1f}")
-                    message = fields.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? commit.subject
-                    committer = fields.count > 1 ? fields[1] : ""
-                case .changes:
-                    let result = try await Git.run(["show", "--format=", "--name-status", "-z", "-M", "--diff-merges=first-parent", commit.sha], in: dir, readOnly: true)
+                if mode != .tree {
+                    // 摘要和列表共用一次 git show。NUL 分隔的头字段不受说明中的换行和控制字符影响。
+                    let format = mode == .commit ? "%cn%x00%ce%x00%ct%x00%B%x00" : ""
+                    let result = try await Git.run(["show", "--no-show-signature", "--format=" + format,
+                                                    "--name-status", "-z", "-M", "--diff-merges=first-parent",
+                                                    commit.sha, "--"], in: dir, readOnly: true)
                     try Task.checkCancellation()
-                    (files, rows) = await Task.detached(priority: .userInitiated) {
-                        let files = NameStatusParser.parse(result.data)
-                        return (files, FileTree.rows(for: files))
+                    var changes = result.data
+                    if mode == .commit {
+                        let fields = changes.split(separator: 0, maxSplits: 4, omittingEmptySubsequences: false)
+                        guard fields.count == 5 else { throw CocoaError(.fileReadCorruptFile) }
+                        committer = String(decoding: fields[0], as: UTF8.self)
+                        committerEmail = String(decoding: fields[1], as: UTF8.self)
+                        committedAt = TimeInterval(String(decoding: fields[2], as: UTF8.self)).map(Date.init(timeIntervalSince1970:))
+                        message = String(decoding: fields[3], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        changes = fields[4]
+                    }
+                    (files, rows) = await Task.detached(priority: .userInitiated) { [changes] in
+                        let files = NameStatusParser.parse(changes)
+                        return (files, mode == .changes ? FileTree.rows(for: files) : [])
                     }.value
-                case .tree: break // CommitTreeView loads directories on demand.
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1023,9 +1067,12 @@ final class RepositoryModel: ObservableObject, Identifiable {
             guard !Task.isCancelled else { return }
             if commit.sha != commitDetail?.commit.sha { collapsedCommitFolders = [] }
             commitDetail = CommitDetail(commit: commit, mode: mode, message: message, committer: committer,
+                                        committerEmail: committerEmail, committedAt: committedAt,
                                         files: files, expandedRows: rows, rows: FileTree.visibleRows(rows, collapsed: collapsedCommitFolders))
             if mode == .changes {
-                selectedCommitFileID = (files.first { $0.id == previousFileID } ?? files.first)?.id
+                // Git 按路径排序，树形列表会将文件夹排在前面。优先保留上次查看的文件。
+                selectedCommitFileID = previousFileID.flatMap { id in files.contains { $0.id == id } ? id : nil }
+                    ?? commitDetail?.rows.first(where: \.isFile)?.id ?? files.first?.id
             }
             commitDetailSlow = false
         }
@@ -1093,12 +1140,16 @@ final class RepositoryModel: ObservableObject, Identifiable {
     }
 
     func setAllMergesCollapsed(_ collapsed: Bool) {
-        collapsedMerges = collapsed ? Set(loadedCommits.filter { $0.parents.count > 1 }.map(\.sha)) : []
+        collapsedMerges = collapsed ? Set(loadedCommits.filter { $0.parents.count > 1 && stashesBySHA[$0.sha] == nil }.map(\.sha)) : []
         scheduleCollapse()
     }
 
     func clearFilter() {
         updateReferences { $0.hidden.removeAll() }
+        removeInclusionFilter()
+    }
+
+    func removeInclusionFilter() {
         guard !filteredRefs.isEmpty else { return }
         filteredRefs = []
         reloadCommitsForFilter(scrollTo: selectedCommitSHA)
@@ -1262,27 +1313,65 @@ final class RepositoryModel: ObservableObject, Identifiable {
                 try await Git.run(["add", "-A"], in: directory)
                 return
             }
-            let paths = Set(files.flatMap { [$0.oldPath, $0.path].compactMap { $0 } })
-            try await Git.run(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
-                              input: Self.pathspec(paths))
+            // 只选了已跟踪文件时，刷新后同名目录中新出现的文件也不应被加入索引。
+            let trackedOnly = files.allSatisfy { $0.kind == .modified || $0.kind == .deleted }
+            let input = trackedOnly ? Self.pathspec(files.map(\.path)) : try transferPathspec(files, unstaging: false)
+            try await Git.run(["add", trackedOnly ? "-u" : "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                              in: directory, input: input)
         }
         if ok { moveSelection(previous, files: files, toStaged: true) }
     }
 
     func unstage(_ files: [FileChange]) async {
         guard !files.isEmpty else { return }
-        let paths = Array(Set(files.flatMap { [$0.oldPath, $0.path].compactMap { $0 } }))
         let previous = selectedChangeIDs
         let ok = await perform("Unstaging…") {
+            let input = try transferPathspec(files, unstaging: true)
             if hasHEAD {
                 try await Git.run(["reset", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
-                                  input: Self.pathspec(paths))
+                                  input: input)
             } else {
                 try await Git.run(["rm", "--cached", "-r", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], in: directory,
-                                  input: Self.pathspec(paths))
+                                  input: input)
             }
         }
         if ok { moveSelection(previous, files: files, toStaged: false) }
+    }
+
+    /// Git 的 literal 路径仍会递归匹配同名目录。删除旧文件时只操作该文件，
+    /// 恢复文件会挤掉索引中同名目录的子项，必须先确认这些子项也在选择中。
+    private func transferPathspec(_ files: [FileChange], unstaging: Bool) throws -> String {
+        var removed = Set<String>(), written = Set<String>()
+        for file in files {
+            if unstaging ? [.added, .copied, .renamed].contains(file.kind) : file.kind == .deleted {
+                removed.insert(file.path)
+            } else { written.insert(file.path) }
+            if file.kind == .renamed, let old = file.oldPath {
+                if unstaging { written.insert(old) } else { removed.insert(old) }
+            }
+        }
+        let selected = written.union(removed)
+        guard files.contains(where: { $0.kind != .modified }) else { return Self.pathspec(selected) }
+        func parents(_ path: String) -> [String] {
+            path.indices.compactMap { path[$0] == "/" ? String(path[..<$0]) : nil }
+        }
+        let directories = Set(written.flatMap(parents))
+        let changes = unstaging ? status.staged : status.unstaged
+        func check(_ path: String) throws {
+            if directories.contains(path) || parents(path).contains(where: written.contains) {
+                throw NSError(domain: "Twig.Transfer", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "This would also change \(path) in the index. Select all affected paths and try again."
+                ])
+            }
+        }
+        for file in changes where !selected.contains(file.path) {
+            try check(file.path)
+            if file.kind == .renamed, let old = file.oldPath { try check(old) }
+        }
+        // 已选中子文件时 Git 会自动移除挡路的旧文件，传入父路径反而会连带其他子文件。
+        var input = Self.pathspec(selected.subtracting(removed.intersection(directories)))
+        for path in removed.subtracting(directories) { input += "\0:(exclude,literal)" + path + "/" }
+        return input
     }
 
     /// 以 NUL 分隔、按字面匹配的路径列表（配合 --pathspec-file-nul）。

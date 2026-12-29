@@ -306,9 +306,9 @@ extension ResetMode {
     /// Fork 弹窗里的说明文字。
     var forkDetail: String {
         switch self {
-        case .soft: "Keep all changes. Stage differences"
-        case .mixed: "Keep all changes. Unstage differences"
-        case .hard: "Discard All Local Changes"
+        case .soft: "Keep the index and files"
+        case .mixed: "Keep files, reset the index"
+        case .hard: "Discard local changes"
         }
     }
 }
@@ -755,24 +755,58 @@ struct RemoteSheet: View {
 
 struct IgnoreSheet: View {
     @ObservedObject var repo: RepositoryModel
-    let initial: String
     @State private var pattern: String
+    @State private var matches: [String] = []
+    @State private var error: String?
+    @State private var loading = false
+
+    private struct Request: Equatable {
+        let text: String
+        let version: Int
+    }
 
     init(repo: RepositoryModel, initial: String) {
         self.repo = repo
-        self.initial = initial
-        _pattern = State(initialValue: initial)
+        // 文件名里包含换行时不能把它拆成多条忽略规则。
+        _pattern = State(initialValue: initial.contains(where: \.isNewline) ? "" : initial)
     }
 
     var body: some View {
-        SheetFrame(title: "Ignore", subtitle: "Add a pattern to .gitignore", actionTitle: "Ignore",
-                   actionDisabled: trimmed(pattern).isEmpty) {
-            let value = pattern
-            Task { await repo.ignore(value) }
+        let request = Request(text: pattern, version: repo.unstagedRowsVersion)
+        let rules = IgnoreRule.patterns(pattern)
+        SheetFrame(title: "Add to .gitignore", subtitle: "Enter one pattern per line. Tracked files are unaffected.",
+                   actionTitle: "Add", actionDisabled: rules.isEmpty || error != nil) {
+            Task { await repo.ignore(patterns: rules) }
         } content: {
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                FieldRow(label: "Pattern") { TextField("", text: $pattern).textFieldStyle(.roundedBorder).focusedOnAppear() }
+            VStack(alignment: .leading, spacing: 6) {
+                TextEditor(text: $pattern).font(.system(.body, design: .monospaced))
+                    .frame(height: 70).overlay(Rectangle().stroke(.quaternary))
+                    .accessibilityLabel("Ignore patterns").focusedOnAppear()
+                if let error { Text(error).foregroundStyle(.red).font(.caption) }
+                else {
+                    Text(loading ? "Checking patterns…" : "Matching untracked files (\(matches.count))")
+                        .font(.caption).foregroundStyle(.secondary)
+                    List(matches, id: \.self) { Text(verbatim: $0).lineLimit(1).truncationMode(.middle).help($0) }
+                        .listStyle(.inset).frame(height: 105)
+                }
             }
+        }
+        .task(id: request) {
+            matches = []
+            error = nil
+            loading = !rules.isEmpty
+            guard loading else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                let paths = repo.status.unstaged.filter { $0.kind == .untracked }.map(\.path)
+                let result = try await IgnoreRule.preview(rules, untracked: paths)
+                try Task.checkCancellation()
+                matches = result
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = error.localizedDescription
+            }
+            loading = false
         }
     }
 }

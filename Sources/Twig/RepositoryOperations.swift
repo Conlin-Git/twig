@@ -474,9 +474,14 @@ extension RepositoryModel {
     /// 把规则追加到仓库根目录的 .gitignore。
     func ignore(_ pattern: String) async {
         guard !pattern.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        await ignore(patterns: [pattern])
+    }
+
+    func ignore(patterns: [String]) async {
+        guard !patterns.isEmpty else { return }
         await perform("Updating .gitignore…") {
             let url = directory.appendingPathComponent(".gitignore")
-            try await Task.detached { try IgnoreRule.append(pattern, toFile: url) }.value
+            try await Task.detached { try IgnoreRule.appendPatterns(patterns, toFile: url) }.value
         }
     }
 

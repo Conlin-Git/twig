@@ -61,9 +61,10 @@ final class RepositoryRefreshTests: XCTestCase {
             repo.detailMode = .commit
             try await eventually { repo.commitDetail?.message.contains("body") == true }
             XCTAssertEqual(log.text, "$ git show")
-            XCTAssertEqual(repo.commitDetail?.files.count, 0)
+            XCTAssertEqual(repo.commitDetail?.files.map(\.path), ["tracked"])
+            XCTAssertTrue(repo.commitDetail?.rows.isEmpty == true)
             repo.detailMode = .changes
-            try await eventually { repo.commitDetail?.files.first?.path == "tracked" }
+            try await eventually { repo.commitDetail?.mode == .changes && repo.commitDetail?.rows.first?.name == "tracked" }
             XCTAssertEqual(log.text, "$ git show\n\n$ git show")
         }
         repo.section = .changes

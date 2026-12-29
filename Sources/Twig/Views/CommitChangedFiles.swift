@@ -19,12 +19,6 @@ struct CommitChangedFiles: View {
     @State private var showsFilter = false
     @FocusState private var filterFocused: Bool
     @State private var quickLook: FileChange?
-    @State private var historyRequest: HistoryRequest?
-    private struct HistoryRequest: Identifiable {
-        let id = UUID()
-        let path, revision: String
-        let blame: Bool
-    }
     @State private var sortOrder = [KeyPathComparator(\FileChange.fileName)]
     @State private var prepared: (request: Request, rows: [FileTreeRow], files: [FileChange])?
 
@@ -43,6 +37,16 @@ struct CommitChangedFiles: View {
     }
 
     private var selection: FileChange? { detail.files.first { $0.id == repo.selectedCommitFileID } }
+
+    private var selectedID: Binding<String?> {
+        Binding(get: { repo.selectedCommitFileID }, set: { value in
+            guard value != repo.selectedCommitFileID else { return }
+            DispatchQueue.main.async {
+                guard repo.commitDetail?.commit.sha == detail.commit.sha else { return }
+                repo.selectedCommitFileID = value
+            }
+        })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -71,7 +75,7 @@ struct CommitChangedFiles: View {
                 .accessibilityLabel("File list layout").help("File list layout")
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
-            .padding(.leading, 6).padding(.trailing, 16).frame(height: 19)
+            .padding(.leading, 6).padding(.trailing, 16).frame(height: 20)
             if showsFilter {
                 HStack(spacing: 4) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -112,9 +116,6 @@ struct CommitChangedFiles: View {
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             if !Task.isCancelled { prepared = (key, result.0, result.1) }
         }
-        .sheet(item: $historyRequest) { request in
-            FileHistorySheet(repo: repo, path: request.path, revision: request.revision, blame: request.blame)
-        }
         .sheet(item: $quickLook) { file in
             FileDiffQuickLook(source: FileDiffSource(file, scope: .commit(detail.commit.sha), in: repo.directory))
         }
@@ -124,7 +125,7 @@ struct CommitChangedFiles: View {
         // 新结果算好之前继续显示上一次的，不回到空列表，避免闪烁和滚动位置复位。
         let result = prepared
         if layout == .combined {
-            Table(result?.files ?? [], selection: $repo.selectedCommitFileID, sortOrder: $sortOrder) {
+            Table(result?.files ?? [], selection: selectedID, sortOrder: $sortOrder) {
                 TableColumn("Name", value: \.fileName) { file in
                     HStack(spacing: 5) {
                         StatusBadge(kind: file.kind)
@@ -147,7 +148,7 @@ struct CommitChangedFiles: View {
             .background(Palette.files)
         } else {
             let rows = layout == .tree && filter.isEmpty ? detail.rows : result.flatMap { $0.request.layout == .combined ? nil : $0.rows } ?? detail.rows
-            List(selection: $repo.selectedCommitFileID) {
+            List(selection: selectedID) {
                 ForEach(rows) { row in
                     FileTreeRowView(row: row, collapsed: collapsed(row), showFileIcon: true) {
                         guard case .folder(let path) = row.kind else { return }
@@ -182,8 +183,8 @@ struct CommitChangedFiles: View {
         Button("Open") { NSWorkspace.shared.open(url) }.disabled(!exists)
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }.disabled(!exists)
         Divider()
-        Button("File History…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: false) }
-        Button("Blame / Timeline…") { historyRequest = HistoryRequest(path: file.path, revision: detail.commit.sha, blame: true) }
+        Button("File History…") { FileHistoryWindow.show(repo, path: file.path, revision: detail.commit.sha, blame: false) }
+        Button("Blame / Timeline…") { FileHistoryWindow.show(repo, path: file.path, revision: detail.commit.sha, blame: true) }
             .disabled(file.kind == .deleted)
         Divider()
         CopyPathButtons(paths: [file.path], directory: repo.directory)

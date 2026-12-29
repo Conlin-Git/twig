@@ -1,10 +1,66 @@
 import SwiftUI
 import TwigCore
 
-struct FileHistorySheet: View {
-    @ObservedObject var repo: RepositoryModel
+/// 文件历史可以和工作区并排查看。窗口绑定到原仓库，即使标签移动也能回到对应提交。
+@MainActor
+final class FileHistoryWindow: NSWindowController, NSWindowDelegate {
+    private static var opened: [ObjectIdentifier: FileHistoryWindow] = [:]
+    private weak var source: RepositoryModel?
+
+    @discardableResult
+    static func show(_ repo: RepositoryModel, path: String, revision: String, blame: Bool) -> FileHistoryWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 580),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let controller = FileHistoryWindow(window: window)
+        controller.source = repo
+        let view = FileHistoryView(directory: repo.directory, path: path, revision: revision, blame: blame,
+                                   reveal: { [weak controller] in controller?.reveal($0) },
+                                   close: { [weak controller] in controller?.close() })
+        let host = NSHostingController(rootView: view)
+        host.sizingOptions = []
+        window.contentViewController = host
+        window.setContentSize(NSSize(width: 920, height: 580))
+        window.title = (path as NSString).lastPathComponent + " — File History — " + repo.info.title
+        window.contentMinSize = NSSize(width: 610, height: 320)
+        window.isReleasedWhenClosed = false
+        window.delegate = controller
+        window.center()
+        opened[ObjectIdentifier(controller)] = controller
+        if AppDelegate.shared.quiet {
+            window.placeQuietly()
+            window.orderBack(nil)
+        } else {
+            controller.showWindow(nil)
+        }
+        return controller
+    }
+
+    func reveal(_ sha: String) {
+        guard let source else { return }
+        if let owner = WorkspaceWindowController.all.first(where: { $0.workspace.repositories.contains { $0 === source } }) {
+            owner.workspace.select(source.id)
+            if !AppDelegate.shared.quiet { owner.showWindow(nil) }
+        } else if source.isStandalone && !AppDelegate.shared.quiet {
+            CommitDetailWindow.bringForward(source)
+        }
+        source.revealCommit(sha)
+    }
+
+    static func closeAll(for repo: RepositoryModel) {
+        for controller in opened.values.filter({ $0.source === repo }) { controller.close() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.contentViewController = nil
+        Self.opened.removeValue(forKey: ObjectIdentifier(self))
+    }
+}
+
+private struct FileHistoryView: View {
+    let directory: URL
     let path, revision: String
-    @Environment(\.dismiss) private var dismiss
+    let reveal: (String) -> Void
+    let close: () -> Void
     @State private var blame: Bool
     @State private var entries = [FileHistory.Entry]()
     @State private var selection: String?
@@ -13,10 +69,13 @@ struct FileHistorySheet: View {
     @State private var loading = true
     @State private var error: String?
 
-    init(repo: RepositoryModel, path: String, revision: String, blame: Bool) {
-        self.repo = repo
+    init(directory: URL, path: String, revision: String, blame: Bool,
+         reveal: @escaping (String) -> Void, close: @escaping () -> Void) {
+        self.directory = directory
         self.path = path
         self.revision = revision
+        self.reveal = reveal
+        self.close = close
         _blame = State(initialValue: blame)
     }
 
@@ -59,25 +118,23 @@ struct FileHistorySheet: View {
                         Button("Copy Commit SHA") { Clipboard.copy(entry.id) }
                         Button("Copy Subject") { Clipboard.copy(entry.subject) }
                         Divider()
-                        CopyPathButtons(paths: [entry.file.path], directory: repo.directory)
+                        CopyPathButtons(paths: [entry.file.path], directory: directory)
                     }
                 }
                 .copyable { selection }
-                .frame(minWidth: 190, idealWidth: 240)
+                .frame(minWidth: 190, idealWidth: 260, maxWidth: 340)
+                .background(InitialColumnWidth(.changes))
                 Group {
                     if let entry = entries.first(where: { $0.id == selection }) {
                         if blame {
                             if entry.file.kind == .deleted {
                                 Text("This file was deleted in this revision.").foregroundStyle(.secondary)
                             } else {
-                                LineAttributionView(repo: repo, revision: entry.id, path: entry.file.path) {
-                                    dismiss()
-                                    repo.revealCommit($0)
-                                }
+                                LineAttributionView(directory: directory, revision: entry.id, path: entry.file.path, reveal: reveal)
                                 .id(entry.id)
                             }
                         } else {
-                            RevisionDiff(source: FileDiffSource(entry.file, scope: .commit(entry.id), in: repo.directory))
+                            RevisionDiff(source: FileDiffSource(entry.file, scope: .commit(entry.id), in: directory))
                         }
                     } else if loading { ProgressView().controlSize(.small) }
                     else { Text(error ?? "No commits for this path").foregroundStyle(.secondary).textSelection(.enabled) }
@@ -89,18 +146,17 @@ struct FileHistorySheet: View {
                 if let error, !entries.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled) }
                 Spacer()
                 Button("Show Commit") {
-                    if let selection { dismiss(); repo.revealCommit(selection) }
+                    if let selection { reveal(selection) }
                 }
                 .disabled(selection == nil)
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Close", action: close).keyboardShortcut(.cancelAction)
             }.padding(10)
         }
-        .frame(width: 840, height: 540)
         .task(id: limit) {
             loading = true
             error = nil
             do {
-                let found = try await FileHistory.entries(path: path, revision: revision, limit: limit + 1, in: repo.directory)
+                let found = try await FileHistory.entries(path: path, revision: revision, limit: limit + 1, in: directory)
                 try Task.checkCancellation()
                 entries = Array(found.prefix(limit))
                 more = found.count > limit
@@ -115,7 +171,7 @@ struct FileHistorySheet: View {
 }
 
 private struct LineAttributionView: View {
-    let repo: RepositoryModel
+    let directory: URL
     let revision, path: String
     let reveal: (String) -> Void
     @State private var lines = [FileHistory.Line]()
@@ -148,7 +204,7 @@ private struct LineAttributionView: View {
             loading = true
             error = nil
             do {
-                let found = try await FileHistory.blame(path: path, revision: revision, start: start, count: pageSize + 1, in: repo.directory)
+                let found = try await FileHistory.blame(path: path, revision: revision, start: start, count: pageSize + 1, in: directory)
                 try Task.checkCancellation()
                 lines = Array(found.prefix(pageSize))
                 hasMore = found.count > pageSize

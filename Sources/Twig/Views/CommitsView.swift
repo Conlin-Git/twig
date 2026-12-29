@@ -15,6 +15,7 @@ struct CommitsView: View {
         } else {
             VSplitView {
                 history.frame(minHeight: 140, idealHeight: 330)
+                    .background(InitialColumnWidth(.graph))
                 CommitDetailView(repo: repo, selection: repo.historySelectionSignal, detail: repo.commitDetailSignal)
                     .frame(minHeight: 140, idealHeight: 420)
             }
@@ -110,7 +111,6 @@ struct CommitListView: View {
     var body: some View {
         let graphColumns = min(repo.graphWidth, CommitGraph.displayColumns)
         let graphWidth = CGFloat(graphColumns) * laneWidth + 12
-        let remotes = Set(repo.remotes)
         GeometryReader { viewport in
             ScrollViewReader { proxy in
                 HorizontalOverflowScrollView([.horizontal, .vertical]) {
@@ -125,7 +125,7 @@ struct CommitListView: View {
                                       onCurrentBranch: repo.currentBranchCommits?.contains(commit.sha) ?? true,
                                       isHead: commit.sha == repo.headSHA,
                                       emphasized: focused,
-                                      remotes: remotes, showTags: repo.showTagBadges,
+                                      stash: repo.stashesBySHA[commit.sha], showTags: repo.showTagBadges,
                                       onToggleCollapse: { repo.toggleCollapse(commit) })
                                 .equatable()
                                 .id(commit.sha)
@@ -135,10 +135,15 @@ struct CommitListView: View {
                                     repo.selectHistoryRow(commit.sha)
                                     focused = true
                                     if NSApp.currentEvent?.clickCount == 2 {
-                                        Task { await repo.checkoutDetached(repo.target(commit)) }
+                                        if repo.stashesBySHA[commit.sha] != nil { repo.section = .stash(commit.sha) }
+                                        else { Task { await repo.checkoutDetached(repo.target(commit)) } }
                                     }
                                 }
-                                .contextMenu { CommitMenu(repo: repo, commit: commit) }
+                                .contextMenu {
+                                    if let stash = repo.stashesBySHA[commit.sha] {
+                                        StashMenu(repo: repo, stash: stash)
+                                    } else { CommitMenu(repo: repo, commit: commit) }
+                                }
                         }
                         if repo.hasOlderCommits {
                             Button(repo.loadingHistory ? "Loading…" : "Load Older Commits") {
@@ -148,6 +153,7 @@ struct CommitListView: View {
                             .padding(8)
                         }
                     }
+                    .padding(.top, 5)
                     .frame(width: max(viewport.size.width, 760))
                 }
                 .background(Palette.history)
@@ -184,9 +190,13 @@ struct CommitListView: View {
         case .end: move(repo.commits.count, proxy)
         case .leftArrow, .rightArrow:
             // 与树形列表一致：左键折叠合并提交带入的分支，右键展开。
-            guard let commit = repo.selectedCommit, commit.parents.count > 1,
+            guard let commit = repo.selectedCommit, repo.stashesBySHA[commit.sha] == nil, commit.parents.count > 1,
                   repo.isCollapsed(commit) == (key == .rightArrow) else { return .ignored }
-            repo.toggleCollapse(commit)
+            let collapse = key == .leftArrow
+            DispatchQueue.main.async {
+                guard repo.selectedCommitSHA == commit.sha, repo.isCollapsed(commit) != collapse else { return }
+                repo.toggleCollapse(commit)
+            }
         case .return:
             guard let commit = repo.selectedCommit else { return .ignored }
             CommitDetailWindow.show(commit, from: repo)
@@ -198,10 +208,15 @@ struct CommitListView: View {
     /// 没有选中的提交时从第一行开始。目标行已可见时 scrollTo 不移动列表。
     private func move(_ offset: Int, _ proxy: ScrollViewProxy) {
         guard !repo.commits.isEmpty else { return }
-        let index = repo.selectedCommitSHA.flatMap { repo.commitPositions[$0] }
-        let next = index.map { min(max($0 + offset, 0), repo.commits.count - 1) } ?? 0
-        repo.selectHistoryRow(repo.commits[next].sha)
-        proxy.scrollTo(repo.commits[next].sha)
+        // SwiftUI 正在分发按键时尚未结束视图更新，等本轮结束再改变选中行。
+        DispatchQueue.main.async {
+            guard !repo.commits.isEmpty, repo.section == .commits else { return }
+            let index = repo.selectedCommitSHA.flatMap { repo.commitPositions[$0] }
+            let next = index.map { min(max($0 + offset, 0), repo.commits.count - 1) } ?? 0
+            let sha = repo.commits[next].sha
+            repo.selectHistoryRow(sha)
+            proxy.scrollTo(sha)
+        }
     }
 }
 
@@ -269,18 +284,18 @@ private struct CommitRow: View, Equatable {
     let isHead: Bool
     /// 列表有焦点时选中行用强调色，否则为灰色（与 Fork 一致）。
     let emphasized: Bool
-    let remotes: Set<String>
+    let stash: StashEntry?
     let showTags: Bool
     let onToggleCollapse: () -> Void
 
-    private var isMerge: Bool { commit.parents.count > 1 }
+    private var isMerge: Bool { stash == nil && commit.parents.count > 1 }
 
     /// 选中另一行时只有新旧两行需要重算；比较时忽略回调。
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.selected == rhs.selected && lhs.emphasized == rhs.emphasized && lhs.collapsed == rhs.collapsed
             && lhs.onCurrentBranch == rhs.onCurrentBranch && lhs.isHead == rhs.isHead && lhs.showTags == rhs.showTags
             && lhs.graphWidth == rhs.graphWidth && lhs.maxColumns == rhs.maxColumns
-            && lhs.row == rhs.row && lhs.commit == rhs.commit && lhs.remotes == rhs.remotes
+            && lhs.row == rhs.row && lhs.commit == rhs.commit && lhs.stash == rhs.stash
     }
 
     /// 与 Fork 一致：标题紧跟在本行最右侧的泳道之后，而不是统一留出整张图的宽度。
@@ -293,14 +308,21 @@ private struct CommitRow: View, Equatable {
         let white = selected && emphasized
         HStack(spacing: 0) {
             HStack(spacing: 4) {
-                ForEach(badges, id: \.label) { badge in
-                    RefBadge(label: badge.label, color: Palette.lane(row?.column ?? 0), hasRemote: badge.hasRemote)
+                if let stash {
+                    Label(stash.ref, systemImage: "archivebox")
+                        .font(.system(size: 12)).lineLimit(1)
+                        .padding(.horizontal, 4).frame(height: 17)
+                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(.secondary))
+                }
+                ForEach(badges, id: \.self) { badge in
+                    RefBadge(label: badge, color: Palette.lane(row?.column ?? 0))
                 }
                 subject
                     .lineLimit(1)
                     .foregroundStyle(white ? AnyShapeStyle(Color.white) : onCurrentBranch ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             }
-            .padding(.leading, textOffset)
+            .padding(.leading, textOffset + 8)
+            .padding(.trailing, 4)
             .frame(maxWidth: .infinity, minHeight: rowHeight, maxHeight: rowHeight, alignment: .leading)
             .background(alignment: .leading) {
                 GraphCell(row: row, maxColumns: maxColumns, isMerge: isMerge, collapsed: collapsed)
@@ -314,6 +336,7 @@ private struct CommitRow: View, Equatable {
                                 .help(collapsed ? "Expand merged branch" : "Collapse merged branch")
                         }
                     }
+                    .padding(.leading, 8)
             }
             .clipped()
             HStack(spacing: 5) {
@@ -335,7 +358,7 @@ private struct CommitRow: View, Equatable {
             if selected {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(emphasized ? Color.accentColor : Palette.selection)
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 8)
             }
         }
         .contentShape(Rectangle())
@@ -343,6 +366,7 @@ private struct CommitRow: View, Equatable {
 
     /// 标题：Conventional Commits 前缀加粗；有正文时在末尾显示 ↩（与 Fork 一致）。
     private var subject: Text {
+        if let stash { return Text(verbatim: stash.title) }
         let prefixLength = commit.subjectPrefixLength
         let split = commit.subject.index(commit.subject.startIndex, offsetBy: prefixLength)
         var text = Text(commit.subject[..<split]).bold() + Text(commit.subject[split...])
@@ -350,19 +374,9 @@ private struct CommitRow: View, Equatable {
         return text
     }
 
-    /// 本地分支与同名远程分支指向同一提交时合并为一个标签（左侧带云朵小框），与 Fork 一致。
-    private var badges: [(label: RefLabel, hasRemote: Bool)] {
-        let remoteNames = Set(commit.refs.lazy.filter { $0.kind == .remote }.map(\.name))
-        var merged: Set<String> = []
-        var result: [(label: RefLabel, hasRemote: Bool)] = []
-        for label in commit.refs where label.kind == .head || label.kind == .local {
-            let remote = remotes.sorted().first { remoteNames.contains($0 + "/" + label.name) }
-            if let remote { merged.insert(remote + "/" + label.name) }
-            result.append((label, remote != nil))
-        }
-        for label in commit.refs where label.kind == .remote && !merged.contains(label.name) { result.append((label, false)) }
-        for label in commit.refs where showTags && label.kind == .tag { result.append((label, false)) }
-        return result
+    private var badges: [RefLabel] {
+        let order: [RefLabel.Kind] = showTags ? [.head, .local, .remote, .tag] : [.head, .local, .remote]
+        return order.flatMap { kind in commit.refs.filter { $0.kind == kind } }
     }
 }
 
@@ -489,7 +503,11 @@ struct CommitDetailView: View {
                    detail.mode == repo.detailMode,
                    detail.commit.sha == repo.selectedCommitSHA || !repo.commitDetailSlow {
                     if repo.detailMode == .commit {
-                        CommitInfoView(detail: detail, reveal: repo.revealCommit)
+                        CommitInfoView(detail: detail, reveal: repo.revealCommit) { file in
+                            guard repo.selectedCommitSHA == detail.commit.sha else { return }
+                            repo.selectedCommitFileID = file.id
+                            repo.detailMode = .changes
+                        }.id(detail.commit.sha)
                     } else {
                         summary(detail.commit)
                         Divider()
@@ -544,6 +562,7 @@ struct CommitDetailView: View {
                 CommitChangedFiles(repo: repo, signal: repo.commitDetailSignal, detail: detail)
             }
             .frame(minWidth: 150, idealWidth: 320)
+            .background(InitialColumnWidth(.history))
             ZStack {
                 let file = detail.files.first { $0.id == repo.selectedCommitFileID }
                 DiffView(source: (detail.commit.sha == repo.selectedCommitSHA ? file : nil).map { FileDiffSource($0, scope: .commit(detail.commit.sha), in: repo.directory) },
@@ -561,32 +580,21 @@ struct CommitDetailView: View {
 private struct CommitInfoView: View {
     let detail: RepositoryModel.CommitDetail
     let reveal: (String) -> Void
+    let showFile: (FileChange) -> Void
+    @State private var showAll = false
 
     private let labelWidth: CGFloat = 76
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 30) { people }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 12) { people }
+                }
+                .textSelection(.enabled)
+                .padding(.top, 14).padding(.leading, 34)
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
-                    GridRow {
-                        Color.clear.frame(width: labelWidth, height: 1)
-                        caption("AUTHOR")
-                    }
-                    GridRow(alignment: .center) {
-                        Avatar(name: detail.commit.author, email: detail.commit.email, size: 40)
-                            .frame(width: labelWidth, alignment: .trailing)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(detail.commit.author).font(.system(size: 14, weight: .medium))
-                                Text(detail.commit.email).font(.system(size: 12)).foregroundStyle(.secondary)
-                            }
-                            Text(Formatters.longDate(detail.commit.date)).font(.system(size: 12)).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.bottom, 6)
-                    if !detail.committer.isEmpty, detail.committer != detail.commit.author {
-                        row("COMMITTER") { Text(detail.committer) }
-                    }
                     if !detail.commit.refs.isEmpty {
                         row("REFS") {
                             HStack(spacing: 4) {
@@ -620,10 +628,52 @@ private struct CommitInfoView: View {
                     .padding(.leading, labelWidth + 14)
                     .padding(.vertical, 14)
                 Divider()
+                if !detail.files.isEmpty {
+                    HStack {
+                        caption("FILES").frame(width: labelWidth, alignment: .trailing)
+                        Text("\(detail.files.count) changed").foregroundStyle(.secondary)
+                        Spacer()
+                        if detail.files.count > 8 {
+                            Button(showAll ? "Collapse" : "Expand All") { showAll.toggle() }.buttonStyle(.link)
+                        }
+                    }.padding(.vertical, 10)
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(detail.files.prefix(showAll ? detail.files.count : 8)) { file in
+                            Button { showFile(file) } label: {
+                                HStack(spacing: 6) {
+                                    StatusBadge(kind: file.kind)
+                                    CommitFileIcon(name: file.fileName)
+                                    PathText(path: file.path)
+                                }.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).help("View changes in " + file.path)
+                        }
+                    }
+                    .padding(.leading, labelWidth + 14).padding(.bottom, 14)
+                }
             }
             .font(.system(size: 12))
             .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var people: some View {
+        person("AUTHOR", detail.commit.author, detail.commit.email, detail.commit.date)
+        if !detail.committer.isEmpty {
+            person("COMMITTER", detail.committer, detail.committerEmail, detail.committedAt)
+        }
+    }
+
+    private func person(_ role: String, _ name: String, _ email: String, _ date: Date?) -> some View {
+        HStack(spacing: 14) {
+            Avatar(name: name, email: email, size: 42)
+            VStack(alignment: .leading, spacing: 3) {
+                caption(role)
+                Text(name).font(.system(size: 14, weight: .medium))
+                Text(email).foregroundStyle(.secondary)
+                if let date { Text(Formatters.longDate(date)).foregroundStyle(.secondary) }
+            }
         }
     }
 

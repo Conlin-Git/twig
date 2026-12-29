@@ -17,7 +17,7 @@ enum Palette {
     static let canvas = Color(nsColor: canvasColor)
     static let history = surface(light: 0xFFFFFF, dark: 0x24292C)
     static let files = surface(light: 0xF5F8FA, dark: 0x24292C)
-    static let localChangesList = surface(light: 0xF5F8FA, dark: 0x282828)
+    static let localChangesList = surface(light: 0xF5F8FA, dark: 0x24292C)
     static let sidebar = surface(light: 0xEAF1F3, dark: 0x1D2022)
     static let inactiveSidebar = surface(light: 0xEAF1F3, dark: 0x272C2D)
     static let chrome = surface(light: 0xEFF4F5, dark: 0x282828)
@@ -186,34 +186,28 @@ struct RemoteGlyph: View {
 }
 
 /// 提交列表中的引用标签。与 Fork 一致：远程分支与标签带一个图标小框；
-/// 本地分支若有同名远程分支指向同一提交，在左侧单独显示一个云朵小框。
+/// 本地分支和远程分支分别显示完整名称。
 struct RefBadge: View {
     let label: RefLabel
     let color: Color
-    var hasRemote = false
 
     var body: some View {
         let tint = label.kind == .tag ? Palette.tag : color
-        HStack(spacing: 3) {
-            if hasRemote {
-                iconBox(tint).padding(1).overlay(RoundedRectangle(cornerRadius: 4).stroke(tint, lineWidth: 1))
+        HStack(spacing: 4) {
+            switch label.kind {
+            case .remote: iconBox(tint)
+            case .tag: iconBox(tint)
+            case .head: Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy))
+            case .local: EmptyView()
             }
-            HStack(spacing: 4) {
-                switch label.kind {
-                case .remote: iconBox(tint)
-                case .tag: iconBox(tint)
-                case .head: Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy))
-                case .local: EmptyView()
-                }
-                Text(label.name).lineLimit(1).truncationMode(.middle)
-            }
-            .font(.system(size: 12, weight: label.kind == .head ? .bold : .regular))
-            .padding(.leading, label.kind == .remote || label.kind == .tag ? 1 : 5)
-            .padding(.trailing, 5)
-            .frame(height: 18)
-            .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.28)))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(tint, lineWidth: 1))
+            Text(label.name).lineLimit(1).truncationMode(.middle)
         }
+        .font(.system(size: 12, weight: label.kind == .head ? .bold : .regular))
+        .padding(.leading, label.kind == .remote || label.kind == .tag ? 1 : 5)
+        .padding(.trailing, 5)
+        .frame(height: 18)
+        .background(RoundedRectangle(cornerRadius: 4).fill(tint.opacity(0.28)))
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(tint, lineWidth: 1))
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -249,11 +243,19 @@ struct PaneHeader<Trailing: View>: View {
 
 struct CommitFileIcon: View {
     let name: String
+    @MainActor private static let cache = NSCache<NSString, NSImage>()
+
+    @MainActor static func image(for name: String) -> NSImage {
+        let suffix = (name as NSString).pathExtension.lowercased()
+        if let hit = cache.object(forKey: suffix as NSString) { return hit }
+        let image = NSWorkspace.shared.icon(for: UTType(filenameExtension: suffix) ?? .data)
+        cache.countLimit = 128
+        cache.setObject(image, forKey: suffix as NSString)
+        return image
+    }
 
     var body: some View {
-        let suffix = (name as NSString).pathExtension
-        let type = UTType(filenameExtension: suffix) ?? .data
-        Image(nsImage: NSWorkspace.shared.icon(for: type))
+        Image(nsImage: Self.image(for: name))
             .resizable().frame(width: 14, height: 14)
             .accessibilityHidden(true)
     }

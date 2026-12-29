@@ -3,10 +3,12 @@ import SwiftUI
 /// 横向溢出时，在视口底部悬浮一个常驻的原生滚动条。
 struct HorizontalOverflowScrollView<Content: View>: View {
     let axes: Axis.Set
+    let showsOverflow: Bool
     let content: () -> Content
 
-    init(_ axes: Axis.Set, @ViewBuilder content: @escaping () -> Content) {
+    init(_ axes: Axis.Set, showsOverflow: Bool = true, @ViewBuilder content: @escaping () -> Content) {
         self.axes = axes
+        self.showsOverflow = showsOverflow
         self.content = content
     }
 
@@ -16,7 +18,7 @@ struct HorizontalOverflowScrollView<Content: View>: View {
                 // 可以纵向滚动时在末尾留出滚动条的高度，最后一行滚到底也不会被挡住。
                 .padding(.bottom, axes == [.horizontal, .vertical] ? OverflowScrollbar.height : 0)
                 .background {
-                    if axes.contains(.horizontal) { HorizontalScrollbarAnchor() }
+                    if showsOverflow && axes.contains(.horizontal) { HorizontalScrollbarAnchor() }
                 }
         }
         .scrollIndicators(.never, axes: .horizontal)

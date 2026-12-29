@@ -73,6 +73,7 @@ struct DiffView: View {
     let retryInitial: (() -> Void)?
     let source: FileDiffSource?
     let toolbarFile: FileChange?
+    let contentVersion: Int
     let forceSplit: Bool
     let onSpace: (() -> Void)?
     /// 仓库正忙时暂存、丢弃按钮置灰但保留在原位，正文不跳动。
@@ -80,7 +81,7 @@ struct DiffView: View {
     typealias TransferHunk = (FileDiffSource, WorkingPatch, DiffDisplayOptions) -> Void
     let transferHunk: TransferHunk?
     let discardHunk: TransferHunk?
-    init(lines: [DiffLine]? = nil, error: String? = nil, retry: (() -> Void)? = nil, source: FileDiffSource?, toolbarFile: FileChange? = nil, forceSplit: Bool = false,
+    init(lines: [DiffLine]? = nil, error: String? = nil, retry: (() -> Void)? = nil, source: FileDiffSource?, toolbarFile: FileChange? = nil, contentVersion: Int = 0, forceSplit: Bool = false,
          placeholder: String = "No file selected", busy: Bool = false, transferHunk: TransferHunk? = nil, discardHunk: TransferHunk? = nil,
          onSpace: (() -> Void)? = nil) {
         self.onSpace = onSpace
@@ -88,6 +89,7 @@ struct DiffView: View {
         self.discardHunk = discardHunk
         self.transferHunk = transferHunk
         self.toolbarFile = toolbarFile
+        self.contentVersion = contentVersion
         self.forceSplit = forceSplit
         self.initialLines = lines
         self.initialError = error
@@ -113,6 +115,7 @@ struct DiffView: View {
         let source: FileDiffSource
         let options: DiffDisplayOptions
         let baseline: [DiffLine]?
+        let version: Int
         let attempt: Int
     }
     @State private var attempt = 0
@@ -121,7 +124,7 @@ struct DiffView: View {
     private var options: DiffDisplayOptions { DiffDisplayOptions(ignoreWhitespace: ignoreWhitespace, context: context >= 0 ? context : nil, entireFile: entireFile) }
     private var request: Request? {
         guard let source, initialLines == nil || options != DiffDisplayOptions() else { return nil }
-        return Request(source: source, options: options, baseline: initialLines, attempt: attempt)
+        return Request(source: source, options: options, baseline: initialLines, version: contentVersion, attempt: attempt)
     }
     private var lines: [DiffLine] {
         guard let request else { return initialLines ?? [] }
@@ -131,10 +134,14 @@ struct DiffView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                    DiffHunkButtons(navigator: navigator)
+                    if !isImage { DiffHunkButtons(navigator: navigator) }
                     HStack(spacing: 5) {
                         if let file = toolbarFile {
                             CommitFileIcon(name: file.fileName)
+                            if let old = file.oldPath {
+                                Text(old).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(file.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                         }
                     }
@@ -147,6 +154,7 @@ struct DiffView: View {
                     }
                     .padding(.horizontal, 4)
                     .help(toolbarFile?.path ?? "")
+                    if !isImage {
                     tool("Ignore whitespaces", "space", active: ignoreWhitespace) { ignoreWhitespace.toggle() }.disabled(source == nil)
                     tool("Show invisible characters", "paragraphsign", active: invisibles) { invisibles.toggle() }
                     tool("Word wrap", "arrow.turn.down.left", active: wrap) { wrap.toggle() }
@@ -157,8 +165,9 @@ struct DiffView: View {
                     tool("Show entire file", "arrow.up.and.down", contextLines: true, active: entireFile) { entireFile.toggle() }.disabled(source == nil)
                     tool("Side by side diff", "rectangle.split.2x1", active: split || forceSplit) { split.toggle() }
                         .disabled(forceSplit)
+                    }
                 }
-            .padding(.horizontal, 4).frame(height: 19)
+            .padding(.horizontal, 4).frame(height: 20)
             Divider()
             if !selectedLines.isEmpty, let source {
                 HStack(spacing: 8) {
@@ -209,6 +218,8 @@ struct DiffView: View {
                     }
                 }
                 .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let source, isImage {
+                ImageDiffView(source: source).id(contentVersion)
             } else if source != nil, lines.isEmpty {
                 Text(options == DiffDisplayOptions() ? "No text changes" : "No diff with these options").foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -299,7 +310,8 @@ struct DiffView: View {
                     Divider()
                 }
                 DiffTextArea(lines: lines, split: forceSplit || split, wrap: wrap, invisibles: invisibles, navigator: navigator,
-                             staging: staging, limitation: limitation, actions: rowActions, onSpace: onSpace)
+                             staging: staging, limitation: limitation, actions: rowActions, onSpace: onSpace,
+                             syntax: DiffSyntax.language(for: source?.file.path))
             }
             .background(Palette.canvas)
         }
@@ -308,6 +320,12 @@ struct DiffView: View {
     /// 改动行的 id 目前就是下标，仍按 id 查找，不依赖这一点。
     private func position(of id: Int) -> Int? {
         lines.indices.contains(id) && lines[id].id == id ? id : lines.firstIndex { $0.id == id }
+    }
+
+    private var isImage: Bool {
+        guard let source, ImageComparison.supports(source.file.path) else { return false }
+        return (lines.count == 1 && lines.first?.kind == .meta && lines.first?.text == "Binary file")
+            || (lines.isEmpty && source.file.kind == .renamed)
     }
 
     private var patchable: Bool {

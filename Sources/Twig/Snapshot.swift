@@ -6,6 +6,7 @@ import TwigCore
 /// 自检模式不激活应用，窗口放在屏幕外（无需屏幕录制权限，也不打扰当前使用）。
 @MainActor
 enum Snapshot {
+    private(set) static var windowSize: NSSize?
     static func runIfRequested() -> Bool {
         var arguments = Array(CommandLine.arguments.dropFirst())
         guard let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count else { return false }
@@ -16,6 +17,13 @@ enum Snapshot {
             arguments.removeSubrange(appearance...(appearance + 1))
         }
         let commits = arguments.contains("--commits")
+        if let index = arguments.firstIndex(of: "--size"), index + 1 < arguments.count {
+            let dimensions = arguments[index + 1].split(separator: "x").compactMap { Int($0) }
+            if dimensions.count == 2, (980...4096).contains(dimensions[0]), (600...2400).contains(dimensions[1]) {
+                windowSize = NSSize(width: dimensions[0], height: dimensions[1])
+            }
+            arguments.removeSubrange(index...(index + 1))
+        }
         var select: String?
         if let selectIndex = arguments.firstIndex(of: "--select"), selectIndex + 1 < arguments.count {
             select = arguments[selectIndex + 1]
@@ -52,6 +60,7 @@ enum Snapshot {
         if arguments.contains("--about") { AboutWindowController.shared.show() }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
+            var fileWindows: [FileHistoryWindow] = []
             if CommandLine.arguments.contains("--exercise"), let repo = WorkspaceWindowController.all.first?.workspace.selected {
                 await exercise(repo)
             }
@@ -70,6 +79,12 @@ enum Snapshot {
                     repo.failure = nil
                 }
                 if commits { repo.section = .commits }
+                if arguments.contains("--summary") { HistoryCommand.summary.perform(in: repo) }
+                if arguments.contains("--tree") { HistoryCommand.tree.perform(in: repo) }
+                if arguments.contains("--stash"), let stash = repo.stashes.first {
+                    repo.sidebarSelection = "stash:" + stash.sha
+                    repo.revealCommit(stash.sha)
+                }
                 if let collapse {
                     print("  collapse target '\(collapse)': commits=\(repo.commits.count) merges=\(repo.commits.filter { $0.parents.count > 1 }.map(\.subject))")
                     for commit in repo.commits where commit.parents.count > 1 && commit.subject.contains(collapse) { repo.toggleCollapse(commit) }
@@ -78,7 +93,12 @@ enum Snapshot {
                     repo.toggleFilter(ref)
                     repo.sidebarSelection = ref.fullName
                 }
+                let regular = repo.commits.filter { repo.stashesBySHA[$0.sha] == nil }
                 switch sheet {
+                case "ignore": repo.sheet = .ignore("*.md")
+                case "reflog": repo.sheet = .reflog
+                case "revisions": repo.sheet = .compareRevisions(nil)
+                case "settings": repo.sheet = .repositoryTool(.settings)
                 case "pull": repo.sheet = .pull
                 case "push": repo.sheet = .push
                 case "track": if let ref = repo.branches.first(where: \.isRemote) { repo.sheet = .checkoutRemote(ref) }
@@ -91,13 +111,13 @@ enum Snapshot {
                 case "remote": repo.sheet = .remote(repo.remotes.first)
                 case "newbranch": if let target = repo.headTarget { repo.sheet = .newBranch(target) }
                 case "newtag": if let target = repo.headTarget { repo.sheet = .newTag(target) }
-                case "reset": if let commit = repo.commits.dropFirst().first { repo.sheet = .reset(commit) }
-                case "cherrypick": if let commit = repo.commits.first(where: { repo.currentBranchCommits?.contains($0.sha) == false }) {
+                case "reset": if let commit = regular.dropFirst().first { repo.sheet = .reset(commit) }
+                case "cherrypick": if let commit = regular.first(where: { repo.currentBranchCommits?.contains($0.sha) == false }) {
                     repo.sheet = .cherryPick(commit)
                 }
-                case "revert": if let commit = repo.commits.first(where: { $0.parents.count > 1 }) ?? repo.commits.first { repo.sheet = .revert(commit) }
-                case "irebase": if let commit = repo.commits.dropFirst(3).first { repo.sheet = .interactiveRebase(repo.target(commit)) }
-                case "compare": if let commit = repo.commits.dropFirst().first { repo.sheet = .compare(commit) }
+                case "revert": if let commit = regular.first(where: { $0.parents.count > 1 }) ?? regular.first { repo.sheet = .revert(commit) }
+                case "irebase": if let commit = regular.dropFirst(3).first { repo.sheet = .interactiveRebase(repo.target(commit)) }
+                case "compare": if let commit = regular.dropFirst().first { repo.sheet = .compare(commit) }
                 case "applystash": if let stash = repo.stashes.first { repo.sheet = .applyStash(stash) }
                 case let name? where name.hasPrefix("rebase:"):
                     if let ref = repo.branches.first(where: { $0.name == name.dropFirst(7) }) { repo.sheet = .rebase(repo.target(ref)) }
@@ -109,7 +129,11 @@ enum Snapshot {
                 }
                 if let select {
                     repo.selectedChangeIDs = Set(repo.status.all.filter { $0.path.hasPrefix(select) }.prefix(1).map(\.id))
-                } else if !commits, let first = repo.status.all.first {
+                    if arguments.contains("--file-history") || arguments.contains("--blame"), let head = repo.headSHA {
+                        fileWindows.append(FileHistoryWindow.show(repo, path: select, revision: head,
+                                                                  blame: arguments.contains("--blame")))
+                    }
+                } else if !commits, repo.selectedChange == nil, let first = repo.status.all.first {
                     repo.selectedChangeIDs = [first.id]
                 }
             }
@@ -135,6 +159,13 @@ enum Snapshot {
                     try? sheetRep.representation(using: .png, properties: [:])?
                         .write(to: URL(fileURLWithPath: "\(output)-\(number + 1)-sheet.png"))
                 }
+            }
+            for (index, controller) in fileWindows.enumerated() {
+                guard let view = controller.window?.contentView?.superview,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(output)-\(index + 1)-file.png"))
+                controller.close()
             }
             if let window = AboutWindowController.shared.window, let view = window.contentView?.superview,
                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {

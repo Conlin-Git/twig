@@ -53,8 +53,11 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         let sidebarHost = NSHostingController(rootView: sidebarView)
         sidebarHost.sizingOptions = []
         let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
-        sidebar.minimumThickness = 220
+        let useDefaultWidth = AppDelegate.shared.quiet || UserDefaults.standard.object(forKey: "NSSplitView Subview Frames TwigWorkspaceSplit") == nil
+        // AppKit 初始化侧栏时会先收缩到最小宽度。首次打开给出与默认布局一致的宽度，保留既有分栏设置。
+        sidebar.minimumThickness = useDefaultWidth ? 257 : 220
         sidebar.maximumThickness = 460
+        sidebar.holdingPriority = .defaultHigh
         sidebar.canCollapse = true
         sidebarItem = sidebar
         let contentHost = NSHostingController(rootView: WorkspaceContentView(workspace: workspace) { [weak self] in
@@ -65,9 +68,10 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         content.minimumThickness = 620
         split.addSplitViewItem(sidebar)
         split.addSplitViewItem(content)
-        split.splitView.autosaveName = "TwigWorkspaceSplit"
+        if !AppDelegate.shared.quiet { split.splitView.autosaveName = "TwigWorkspaceSplit" }
 
         window.contentViewController = split
+        window.setContentSize(Self.defaultSize)
         window.titleVisibility = .hidden
         window.toolbarStyle = .unified
         // Fork 的工具栏和标签栏之间没有分隔线（浅色外观下系统默认会画一条）。
@@ -101,7 +105,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private var selected: RepositoryModel? { workspace.selected }
+    var selected: RepositoryModel? { workspace.selected }
 
     /// 侧栏右缘在窗口中的横坐标；侧栏收起时为 0。
     private var sidebarMaxX: CGFloat {
@@ -148,7 +152,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
         }
         if AppDelegate.shared.quiet {
             // 自检：保持真实尺寸计算，只把窗口移到屏幕外。
-            window.setFrame(NSRect(origin: .zero, size: frame.size), display: false)
+            window.setFrame(NSRect(origin: .zero, size: Snapshot.windowSize ?? frame.size), display: false)
             window.placeQuietly()
         } else {
             window.setFrame(frame, display: false)
@@ -342,8 +346,14 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
 
     @objc func selectNextRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(1) }
     @objc func selectPreviousRepositoryTab(_ sender: Any?) { workspace.selectAdjacent(-1) }
-    @objc func showLocalChanges(_ sender: Any?) { selected?.section = .changes }
-    @objc func showAllCommits(_ sender: Any?) { selected?.section = .commits }
+    @objc func showLocalChanges(_ sender: Any?) {
+        selected?.sidebarSelection = nil
+        selected?.section = .changes
+    }
+    @objc func showAllCommits(_ sender: Any?) {
+        selected?.sidebarSelection = nil
+        selected?.section = .commits
+    }
 
     @objc func inspectRepository(_ sender: NSMenuItem) {
         guard let selected, let name = sender.representedObject as? String,
@@ -384,20 +394,25 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
             return !repo.remotes.isEmpty
         }
         if action == #selector(cancelActivity(_:)) { return selected?.canCancelActivity == true }
+        if action == #selector(quickStash(_:)) { return selected?.canQuickStash == true }
         if action == #selector(saveStash(_:)) {
             guard let repo = selected else { return false }
-            return !repo.isBusy && !repo.isMerging && !repo.status.isEmpty
+            return !repo.isBusy && !repo.isMerging && repo.hasHEAD && !repo.status.isEmpty
+        }
+        if action == #selector(checkoutBranch(_:)) {
+            guard let repo = selected else { return false }
+            return !repo.isBusy && !repo.isMerging && !repo.branches.isEmpty
         }
         if [#selector(newBranch(_:)), #selector(newTag(_:)), #selector(newWorktree(_:))].contains(action) {
             guard let repo = selected else { return false }
             return !repo.isBusy && repo.headTarget != nil
         }
-        if action == #selector(applyPatch(_:)) || action == #selector(showRepositoryTool(_:)) {
+        if [#selector(applyPatch(_:)), #selector(showRepositoryTool(_:)), #selector(addIgnoreRule(_:)), #selector(composeCommit(_:))].contains(action) {
             guard let repo = selected else { return false }
             return !repo.isBusy
         }
         if [#selector(refresh(_:)), #selector(showLocalChanges(_:)), #selector(showAllCommits(_:)),
-            #selector(inspectRepository(_:)), #selector(revealInFinder(_:))].contains(action) {
+            #selector(inspectRepository(_:)), #selector(revealInFinder(_:)), #selector(openTerminal(_:))].contains(action) {
             return selected != nil
         }
         if action == #selector(mergeWorkspaceWindows(_:)) {
@@ -414,6 +429,11 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool { isEnabled(item.action) }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(historyCommand(_:)) {
+            guard let command = menuItem.representedObject as? HistoryCommand else { return false }
+            menuItem.state = selected.map { command.checked(in: $0) } == true ? .on : .off
+            return selected.map { command.enabled(in: $0) } == true
+        }
         if menuItem.action == #selector(showLocalChanges(_:)) { menuItem.state = selected?.section == .changes ? .on : .off }
         if menuItem.action == #selector(showAllCommits(_:)) { menuItem.state = selected?.section == .commits ? .on : .off }
         return isEnabled(menuItem.action)
@@ -434,7 +454,7 @@ final class WorkspaceWindowController: NSWindowController, NSWindowDelegate, NST
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         switch identifier {
         case .repositoryActions:
-            let quickLaunch = button(.quickLaunch, "Quick Launch", NSImage(systemSymbolName: "folder", accessibilityDescription: nil)!, #selector(showQuickLaunch(_:)), "Quick Launch")
+            let quickLaunch = button(.quickLaunch, "Quick Launch", NSImage(systemSymbolName: "folder", accessibilityDescription: nil)!, #selector(showQuickLaunch(_:)), "Quick Launch (⌘P)")
             let stash = RepositoryActionToolbarItem(.stash, identifier: .stash, controller: self)
             // 位置取自 Fork（相对侧栏右缘）：Quick Launch 图标中心 46，Fetch | Pull | Push 为 46 宽的分段，Stash 52 宽。
             let x = -Self.toolbarLeadingInset

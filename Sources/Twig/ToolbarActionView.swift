@@ -31,6 +31,7 @@ final class ToolbarActionView: NSView {
     private let source: NSToolbarItem
     private let icon = ToolbarGlyphView()
     private let caption = NSTextField(labelWithString: "")
+    private let badge = NSTextField(labelWithString: "")
     private let primary = ToolbarButton()
     private var disclosure: ToolbarButton?
     private var widthConstraint: NSLayoutConstraint!
@@ -47,6 +48,16 @@ final class ToolbarActionView: NSView {
         caption.setAccessibilityElement(false)
         addSubview(icon)
         addSubview(caption)
+        if source.itemIdentifier == .push || source.itemIdentifier == .pull {
+            badge.font = .systemFont(ofSize: 9, weight: .semibold)
+            badge.textColor = .white
+            badge.alignment = .center
+            badge.wantsLayer = true
+            badge.layer?.cornerRadius = 6
+            badge.layer?.backgroundColor = NSColor.systemGray.cgColor
+            badge.setAccessibilityElement(false)
+            addSubview(badge)
+        }
         let menuItem = source as? NSMenuToolbarItem
         primary.target = self
         primary.action = source.action == nil && menuItem != nil ? #selector(popUpMenu) : #selector(performPrimary)
@@ -99,6 +110,13 @@ final class ToolbarActionView: NSView {
         caption.textColor = enabled ? Self.captionColor : Self.disabledColor
         primary.isEnabled = enabled
         primary.setAccessibilityLabel(title)
+        if badge.superview != nil {
+            let branch = (source.target as? WorkspaceWindowController)?.selected?.currentBranch
+            let count = (source.itemIdentifier == .pull ? branch?.behind : branch?.ahead) ?? 0
+            badge.isHidden = count == 0
+            badge.stringValue = count > 99 ? "99+" : String(count)
+            primary.setAccessibilityValue(count == 0 ? nil : String(count))
+        }
         primary.toolTip = source.toolTip
         disclosure?.isEnabled = enabled
         disclosure?.setAccessibilityLabel("\(title) menu")
@@ -121,6 +139,10 @@ final class ToolbarActionView: NSView {
         default: side = 17
         }
         icon.frame = NSRect(x: round(iconCenter - side / 2), y: round(14 - side / 2), width: side, height: side)
+        if badge.superview != nil, !badge.isHidden {
+            let width = max(13, ceil(badge.intrinsicContentSize.width) + 3)
+            badge.frame = NSRect(x: bounds.width - width, y: 0, width: width, height: 12)
+        }
         primary.frame = bounds
         if let disclosure {
             disclosure.frame = NSRect(x: round(center + 5), y: 1, width: 18, height: 24)
@@ -313,6 +335,8 @@ private final class ToolbarCenteredView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         card.translatesAutoresizingMaskIntoConstraints = true
+        // Branch 由 layout() 手工定位，先按约束确定初始大小，避免首次安装时和零尺寸的 autoresizing mask 冲突。
+        if let trailing { trailing.setFrameSize(trailing.fittingSize) }
         trailing?.translatesAutoresizingMaskIntoConstraints = true
         addSubview(card)
         if let trailing { addSubview(trailing) }

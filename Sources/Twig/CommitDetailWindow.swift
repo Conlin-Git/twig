@@ -33,6 +33,10 @@ final class CommitDetailWindow: NSWindowController, NSWindowDelegate {
         model.showOnly(commit, remoteRefs: Set(source.branches.lazy.filter(\.isRemote).map(\.fullName)))
     }
 
+    static func bringForward(_ model: RepositoryModel) {
+        opened.values.first { $0.model === model }?.showWindow(nil)
+    }
+
     func windowWillClose(_ notification: Notification) {
         model?.shutdown()
         Self.opened.removeValue(forKey: ObjectIdentifier(self))

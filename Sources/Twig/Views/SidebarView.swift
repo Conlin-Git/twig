@@ -117,7 +117,7 @@ struct SidebarView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 34).padding(.trailing, 20)
             .padding(.top, 6)
             .padding(.bottom, 6)
 
@@ -132,9 +132,9 @@ struct SidebarView: View {
                 }
                 navigationRow("All Commits", section: .commits) { Image(systemName: "tray.full.fill") }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 16)
 
-            Divider().padding(.top, 10)
+            Divider().padding(.top, 8)
 
             HStack(spacing: 0) {
                 modeButton("Repository", search: false) { BranchGlyph(size: 14, lineWidth: 1.5) }
@@ -194,18 +194,19 @@ struct SidebarView: View {
     /// 导航选中态与当前仓库标签使用相同的底色。
     private func navigationRow<Icon: View>(_ title: String, section: RepositoryModel.Section,
                                            @ViewBuilder icon: () -> Icon) -> some View {
-        let selected = repo.section == section
+        let selected = repo.section == section && (section != .commits || repo.sidebarSelection == nil)
         return Button {
+            repo.sidebarSelection = nil
             repo.section = section
         } label: {
             HStack(spacing: 8) {
                 icon().font(.system(size: 13)).frame(width: 18)
                 Text(title)
-                Spacer()
+                Spacer(minLength: 0)
             }
             .font(.system(size: 13))
             .foregroundStyle(Color.primary)
-            .padding(.horizontal, 10)
+            .padding(.leading, 24).padding(.trailing, 3)
             .frame(height: 22)
             .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Palette.selection : Color.clear))
             .contentShape(Rectangle())
@@ -232,7 +233,11 @@ struct SidebarView: View {
                            set: { if $0 { collapsedMatches.remove(group) } else { collapsedMatches.insert(group) } })
         }
         // 列表刷新时可能用同一个值回调，不应因此切换视图；再次点击已选中的行由 clickTarget 处理。
-        return List(selection: Binding(get: { repo.sidebarSelection }, set: { if $0 != repo.sidebarSelection { select($0) } })) {
+        let selection = Binding(get: { repo.sidebarSelection }, set: { value in
+            guard value != repo.sidebarSelection else { return }
+            DispatchQueue.main.async { if value != repo.sidebarSelection { select(value) } }
+        })
+        return List(selection: selection) {
             if !pins.isEmpty {
                 DisclosureGroup(isExpanded: expanded("Pinned", $pinnedExpanded, hasMatches: true)) {
                     ForEach(pins, id: \.self) { id in
@@ -305,14 +310,7 @@ struct SidebarView: View {
                 Divider()
                 Button("Copy Path") { repo.copyPath(worktree) }
             } else if let stash = stash(ids.first) {
-                Button("Inspect Changes") { repo.section = .stash(stash.sha) }
-                Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
-                Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
-                Button("Delete '\(stash.title)'…") { Task { await repo.deleteStash(stash) } }.disabled(repo.isBusy)
-                Divider()
-                Button("Copy Stash Message") { Clipboard.copy(stash.title) }
-                Button("Copy Stash Name") { Clipboard.copy(stash.ref) }
-                Button("Copy Stash SHA") { Clipboard.copy(stash.sha) }
+                StashMenu(repo: repo, stash: stash)
             } else if let path = submodule(ids.first) {
                 let folder = repo.directory.appendingPathComponent(path)
                 Button("Open '\((path as NSString).lastPathComponent)'") { openSubmodule(path) }
@@ -394,7 +392,13 @@ struct SidebarView: View {
         repo.sidebarSelection = id
         if let ref = ref(id) { repo.reveal(ref) }
         if let tag = tag(id) { repo.reveal(tag) }
-        if let stash = stash(id) { repo.section = .stash(stash.sha) }
+        if let stash = stash(id) {
+            if repo.includeStashHistory, repo.commitPositions[stash.sha] != nil {
+                repo.revealCommit(stash.sha)
+            } else {
+                repo.section = .stash(stash.sha)
+            }
+        }
     }
 }
 
@@ -724,5 +728,22 @@ struct FunnelShape: Shape {
         path.addLine(to: CGPoint(x: rect.minX + w * 0.38, y: rect.minY + h * 0.5))
         path.closeSubpath()
         return path
+    }
+}
+
+
+struct StashMenu: View {
+    @ObservedObject var repo: RepositoryModel
+    let stash: StashEntry
+
+    var body: some View {
+        Button("Inspect Changes") { repo.section = .stash(stash.sha) }
+        Button("Apply '\(stash.title)'…") { repo.sheet = .applyStash(stash) }.disabled(repo.isBusy)
+        Button("Rename '\(stash.title)'…") { repo.sheet = .renameStash(stash) }.disabled(repo.isBusy)
+        Button("Delete '\(stash.title)'…") { Task { await repo.deleteStash(stash) } }.disabled(repo.isBusy)
+        Divider()
+        Button("Copy Stash Message") { Clipboard.copy(stash.title) }
+        Button("Copy Stash Name") { Clipboard.copy(stash.ref) }
+        Button("Copy Stash SHA") { Clipboard.copy(stash.sha) }
     }
 }

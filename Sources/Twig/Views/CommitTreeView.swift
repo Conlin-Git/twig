@@ -5,11 +5,6 @@ struct CommitTreeView: View {
     let commit: String
     let repo: RepositoryModel
     @State private var selected: CommitTreeItem?
-    @State private var history: HistoryPath?
-    private struct HistoryPath: Identifiable {
-        let id: String
-        let blame: Bool
-    }
 
     var body: some View {
         HSplitView {
@@ -20,8 +15,8 @@ struct CommitTreeView: View {
             .contextMenu(forSelectionType: CommitTreeItem.self) { items in
                 if let item = items.first {
                     if item.file.kind == .blob {
-                        Button("File History…") { history = HistoryPath(id: item.path, blame: false) }
-                        Button("Blame / Timeline…") { history = HistoryPath(id: item.path, blame: true) }
+                        Button("File History…") { FileHistoryWindow.show(repo, path: item.path, revision: commit, blame: false) }
+                        Button("Blame / Timeline…") { FileHistoryWindow.show(repo, path: item.path, revision: commit, blame: true) }
                         Divider()
                     }
                     CopyPathButtons(paths: [item.path], directory: repo.directory)
@@ -39,7 +34,6 @@ struct CommitTreeView: View {
             }
             .frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .sheet(item: $history) { FileHistorySheet(repo: repo, path: $0.id, revision: commit, blame: $0.blame) }
     }
 }
 

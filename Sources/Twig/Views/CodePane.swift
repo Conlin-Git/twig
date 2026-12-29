@@ -40,6 +40,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     /// 整行放得下时文字上方的空白。
     var lineInset: CGFloat = 1
     var wraps = false
+    var syntax: DiffSyntax.Language?
     /// 折行的并排视图中，较矮一侧补上的高度。
     var rowPadding: [Int: CGFloat] = [:]
     var showsInvisibles = false { didSet { if oldValue != showsInvisibles { needsDisplay = true } } }
@@ -82,6 +83,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             if let toolTip = row.toolTip { text.addAttribute(.toolTip, value: toolTip, range: range) }
             if row.indented { text.addAttribute(.paragraphStyle, value: note, range: range) }
         }
+        if let syntax { DiffSyntax.highlight(text, language: syntax, rows: rows, starts: starts) }
         textStorage?.setAttributedString(text)
         // 换内容后插入点默认落在末尾，会把视图带到底部。
         setSelectedRange(NSRange(location: 0, length: 0))

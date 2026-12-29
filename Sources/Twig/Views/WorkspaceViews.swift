@@ -116,8 +116,6 @@ struct RepositoryContentView: View {
         case .compare(let commit): CompareSheet(repo: repo, commit: commit)
         case .compareRevisions(let target): RevisionComparisonSheet(repo: repo, target: target)
         case .reflog: ReflogSheet(repo: repo)
-        case .fileHistory(let path, let revision, let blame):
-            FileHistorySheet(repo: repo, path: path, revision: revision, blame: blame)
         case .renameBranch(let ref): RenameBranchSheet(repo: repo, ref: ref)
         case .deleteBranch(let ref): DeleteBranchSheet(repo: repo, ref: ref)
         case .deleteTag(let tag): DeleteTagSheet(repo: repo, tag: tag)
@@ -138,8 +136,14 @@ struct FailureAlert: ViewModifier {
     @ObservedObject var repo: RepositoryModel
 
     func body(content: Content) -> some View {
-        content.alert(repo.failure?.title ?? "", isPresented: Binding(get: { repo.failure != nil && (repo.sheet != nil || repo.isStandalone) },
-                                                                      set: { if !$0 { repo.failure = nil } }), presenting: repo.failure) { failure in
+        let current = repo.failure
+        let presented = Binding(get: { repo.failure != nil && (repo.sheet != nil || repo.isStandalone) }, set: { visible in
+            guard !visible, let current else { return }
+            DispatchQueue.main.async {
+                if repo.failure?.id == current.id { repo.failure = nil }
+            }
+        })
+        content.alert(current?.title ?? "", isPresented: presented, presenting: current) { failure in
             Button("OK", role: .cancel) {}
             Button("Copy") { Clipboard.copy(failure.message) }
         } message: { failure in
@@ -165,7 +169,7 @@ struct TabBarView: View {
                 let count = CGFloat(max(workspace.repositories.count, 1))
                 let equalWidth = max(0, (geometry.size.width - (count - 1) * Self.spacing) / count)
                 ScrollViewReader { reader in
-                    HorizontalOverflowScrollView(.horizontal) {
+                    HorizontalOverflowScrollView(.horizontal, showsOverflow: tabsOverflow) {
                         HStack(spacing: Self.spacing) {
                             ForEach(workspace.repositories) { repo in
                                 RepositoryTab(repo: repo, workspace: workspace, selected: repo.id == workspace.selectedID,
@@ -193,7 +197,7 @@ struct TabBarView: View {
             }
             .frame(height: Self.tabHeight + (tabsOverflow ? Self.scrollbarHeight : 0))
             .padding(2)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+            .background(Capsule().fill(Color.primary.opacity(0.06)))
             HStack(spacing: 5) {
                 if let repo = workspace.selected {
                     HistoryOptionsMenu(repo: repo)
@@ -342,8 +346,8 @@ private struct RepositoryTab: View {
                 }
                 .padding(.horizontal, 4)
             }
-            .background(RoundedRectangle(cornerRadius: 5).fill(background))
-            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(selected ? 0.15 : 0)))
+            .background(Capsule().fill(background))
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(selected ? 0.15 : 0)))
             .contentShape(Rectangle())
             .onTapGesture { workspace.select(repo.id) }
             .tabDraggable(repo)

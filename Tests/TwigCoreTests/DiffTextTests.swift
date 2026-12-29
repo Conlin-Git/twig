@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class DiffTextTests: OffscreenUITestCase {
-    private static let sample = """
+    nonisolated private static let sample = """
     @@ -1,6 +1,7 @@ func demo()
      \tif ready {
     -\t\tlet old = 1
@@ -69,6 +69,22 @@ final class DiffTextTests: OffscreenUITestCase {
             text.copy(nil)
             XCTAssertEqual(copied, "func demo()")
         }
+    }
+
+    func testSyntaxPreservesUTF16OffsetsAndHunkHeaders() async throws {
+        let (_, area) = try await open("@@ -1 +1 @@\n-let a = 1\n+let a = \"中文🚢\" // next\n")
+        let storage = try XCTUnwrap(area.panes.first?.text.textStorage)
+        let text = storage.string as NSString
+        func color(_ token: String) throws -> NSColor {
+            let range = text.range(of: token)
+            guard range.location != NSNotFound else { XCTFail("Missing token: \(token)"); return .clear }
+            return try XCTUnwrap(storage.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor)
+        }
+        XCTAssertTrue(storage.string.contains("let a = \"中文🚢\" // next"))
+        XCTAssertEqual(try color("@@"), NSColor.secondaryLabelColor)
+        XCTAssertEqual(try color("// next"), NSColor.secondaryLabelColor)
+        XCTAssertNotEqual(try color("let"), NSColor.labelColor)
+        XCTAssertNotEqual(try color("中文"), try color("let"))
     }
 
     func testLineBreakingCharactersStayInTheirRow() async throws {
@@ -256,7 +272,11 @@ final class DiffTextTests: OffscreenUITestCase {
         let renamed = FileDiffSource(FileChange(path: "b", oldPath: "a", kind: .renamed, staged: false), scope: .changes, in: FileManager.default.temporaryDirectory)
         let limited = try await open(source: renamed).area.panes[0]
         XCTAssertNotNil(limited.text.textStorage?.attribute(.toolTip, at: 0, effectiveRange: nil))
-        XCTAssertEqual(limited.gutter.width, 2 * 27.5 + 7)
+        // 短文件的双行号栏与 Fork 一样为 48 pt，可操作的文件另留 20 pt 勾选区。
+        XCTAssertEqual(limited.gutter.width, 48)
+        XCTAssertEqual(pane.gutter.width - limited.gutter.width, 20)
+        let long = try await open("@@ -10001 +10001 @@\n-old\n+new\n")
+        XCTAssertEqual(long.area.panes[0].gutter.width, 68 + 3 * 6.5 * 2)
     }
 
     func testCopyAsPatchFromTextSelection() async throws {

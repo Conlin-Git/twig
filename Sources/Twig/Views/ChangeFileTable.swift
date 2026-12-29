@@ -7,7 +7,14 @@ struct WorkingFileDisplay: Equatable {
     let filter: String
     let flat: Bool
     var collapsed: Set<String> = []
-    var custom: Bool { flat || !filter.isEmpty }
+    var hideUntracked = false
+    var filtered: Bool { hideUntracked || !filter.isEmpty }
+    var custom: Bool { flat || filtered }
+
+    func matching(_ files: [FileChange]) -> [FileChange] {
+        let included = hideUntracked ? files.filter { $0.kind != .untracked } : files
+        return FileTree.matchingFiles(included, query: filter)
+    }
 }
 
 /// 固定行高的 AppKit 表格只为可见行借用单元格。滚动时不发布仓库状态，也不重建文件树。
@@ -30,7 +37,7 @@ struct ChangeFileTable: NSViewRepresentable {
         table.addTableColumn(column)
         table.headerView = nil
         table.style = .inset
-        table.rowHeight = 21
+        table.rowHeight = 22
         table.usesAutomaticRowHeights = false
         table.intercellSpacing = .zero
         table.backgroundColor = .clear
@@ -59,6 +66,8 @@ struct ChangeFileTable: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
+        table.isEnabled = context.environment.isEnabled
+        context.coordinator.ready = table.isEnabled
         context.coordinator.preview = preview
         context.coordinator.onToggleFolder = toggleFolder
         context.coordinator.onSelectFolder = selectFolder
@@ -68,6 +77,7 @@ struct ChangeFileTable: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let repo: RepositoryModel
         let staged: Bool
+        var ready = true
         var preview: ((FileChange) -> Void)?
         var onToggleFolder: ((String) -> Void)?
         var onSelectFolder: ((String?) -> Void)?
@@ -174,6 +184,7 @@ struct ChangeFileTable: NSViewRepresentable {
         }
 
         @objc func openSelection(_ table: NSTableView) {
+            guard ready else { return }
             let selected = files(at: table.selectedRowIndexes)
             if !selected.isEmpty, !repo.isBusy { transfer(selected) }
         }
@@ -206,7 +217,7 @@ struct ChangeFileTable: NSViewRepresentable {
         /// 文件夹菜单作用于其中的全部文件；过滤时只作用于匹配的文件。
         private func folderMenu(_ path: String) -> NSMenu {
             let all = (staged ? repo.status.staged : repo.status.unstaged).filter { $0.path.hasPrefix(path + "/") }
-            let files = FileTree.matchingFiles(all, query: display?.filter ?? "")
+            let files = display?.matching(all) ?? all
             let menu = NSMenu()
             menu.autoenablesItems = false
             let enabled = !repo.isBusy && !files.isEmpty
@@ -226,6 +237,7 @@ struct ChangeFileTable: NSViewRepresentable {
         }
 
         func menu(for indexes: IndexSet) -> NSMenu? {
+            guard ready else { return nil }
             if indexes.count == 1, let index = indexes.first, rows.indices.contains(index), case .folder(let path) = rows[index].kind {
                 return folderMenu(path)
             }
@@ -264,16 +276,27 @@ struct ChangeFileTable: NSViewRepresentable {
             menu.addItem(.separator())
             if files.count == 1, let head = repo.headSHA, ![.untracked, .added].contains(first.kind) {
                 let path = first.oldPath ?? first.path
-                menu.addItem(MenuAction("File History…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: false) })
-                menu.addItem(MenuAction("Blame / Timeline…") { self.repo.sheet = .fileHistory(path: path, revision: head, blame: true) })
+                menu.addItem(MenuAction("File History…") { FileHistoryWindow.show(self.repo, path: path, revision: head, blame: false) })
+                menu.addItem(MenuAction("Blame / Timeline…") { FileHistoryWindow.show(self.repo, path: path, revision: head, blame: true) })
                 menu.addItem(.separator())
             }
             menu.addItem(MenuAction(staged ? "Unstage" : "Stage", enabled: !busy) { self.transfer(files) })
+            let filtered = display?.filtered == true
+            let bulkTitle = (staged ? "Unstage" : "Stage") + (filtered ? " Matches" : " All")
+            let bulk = MenuAction(bulkTitle, enabled: !busy) { [display] in
+                guard self.ready, self.display == display, !self.repo.isBusy else { return }
+                if let display, display.filtered {
+                    let all = self.staged ? self.repo.status.staged : self.repo.status.unstaged
+                    self.transfer(display.matching(all))
+                } else {
+                    Task { self.staged ? await self.repo.unstageAll() : await self.repo.stageAll() }
+                }
+            }
             if staged {
-                menu.addItem(MenuAction("Unstage All", enabled: !busy) { Task { await self.repo.unstageAll() } })
+                menu.addItem(bulk)
             } else {
                 menu.addItem(MenuAction("Discard Changes…", enabled: !busy && !conflicted) { Task { await self.repo.discard(files) } })
-                menu.addItem(MenuAction("Stage All", enabled: !busy) { Task { await self.repo.stageAll() } })
+                menu.addItem(bulk)
                 menu.addItem(.separator())
                 let ignore = NSMenu()
                 ignore.autoenablesItems = false
@@ -378,7 +401,6 @@ private final class ChangeCell: NSTableCellView {
             return (kind, renderer.nsImage ?? NSImage())
         })
     }()
-    private static let document = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
     private static let directory = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)
     private static let closed = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
     private static let open = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
@@ -397,8 +419,8 @@ private final class ChangeCell: NSTableCellView {
             folder = false
             mark.image = Self.badges[file.kind]
             mark.contentTintColor = nil
-            icon.image = Self.document
-            icon.contentTintColor = .secondaryLabelColor
+            icon.image = CommitFileIcon.image(for: file.fileName)
+            icon.contentTintColor = nil
             deleted = file.kind == .deleted
         }
         if deleted {

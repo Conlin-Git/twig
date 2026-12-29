@@ -24,11 +24,14 @@ enum MainMenu {
         let file = submenu(main, "File")
         item(file, "New Window", #selector(AppDelegate.newWorkspace(_:)), "n")
         item(file, "New Tab…", #selector(NSResponder.newWindowForTab(_:)), "t")
-        item(file, "New Repository…", #selector(AppDelegate.createRepository(_:)), "")
-        item(file, "Clone Repository…", #selector(AppDelegate.cloneRepository(_:)), "")
-        item(file, "Open Repository…", #selector(AppDelegate.openRepository(_:)), "o")
+        item(file, "Create New Local Repository…", #selector(AppDelegate.createRepository(_:)), "")
+        item(file, "Clone…", #selector(AppDelegate.cloneRepository(_:)), "n", [.command, .shift])
+        item(file, "Open…", #selector(AppDelegate.openRepository(_:)), "o")
         submenu(file, "Open Recent").delegate = RecentMenu.shared
-        item(file, "Quick Launch…", #selector(WorkspaceWindowController.showQuickLaunch(_:)), "p", [.command, .option])
+        item(file, "Quick Launch…", #selector(WorkspaceWindowController.showQuickLaunch(_:)), "p")
+        let previousLaunch = item(file, "Quick Launch…", #selector(WorkspaceWindowController.showQuickLaunch(_:)), "p", [.command, .option])
+        previousLaunch.isHidden = true
+        previousLaunch.allowsKeyEquivalentWhenHidden = true
         item(file, "Open in New Window…", #selector(AppDelegate.openRepositoryInNewWindow(_:)), "o", [.command, .shift])
         file.addItem(.separator())
         item(file, "Close Tab", #selector(WorkspaceWindowController.closeTab(_:)), "w")
@@ -75,8 +78,14 @@ enum MainMenu {
         item(transformations, "Capitalize", #selector(NSTextView.capitalizeWord(_:)), "")
 
         let view = submenu(main, "View")
-        item(view, "Local Changes", #selector(WorkspaceWindowController.showLocalChanges(_:)), "1")
-        item(view, "All Commits", #selector(WorkspaceWindowController.showAllCommits(_:)), "2")
+        item(view, "Show Uncommitted Changes", #selector(WorkspaceWindowController.showLocalChanges(_:)), "1")
+        item(view, "Show All Commits", #selector(WorkspaceWindowController.showAllCommits(_:)), "2")
+        let details = submenu(view, "Commit Details")
+        for command in HistoryCommand.allCases {
+            item(command.inDetails ? details : view, command.rawValue, #selector(WorkspaceWindowController.historyCommand(_:)),
+                 command.key, command.modifiers).representedObject = command
+        }
+        view.addItem(.separator())
         let insights = submenu(view, "Repository Insights")
         for tool in RepositoryInspector.Tool.allCases {
             let entry = item(insights, tool.rawValue + "…", #selector(WorkspaceWindowController.inspectRepository(_:)), "")
@@ -90,6 +99,9 @@ enum MainMenu {
         AppearancePreference.shared.populate(submenu(view, "Appearance"))
 
         let repository = submenu(main, "Repository")
+        item(repository, "Commit", #selector(WorkspaceWindowController.composeCommit(_:)), "c", [.command, .shift])
+        item(repository, "Add .gitignore…", #selector(WorkspaceWindowController.addIgnoreRule(_:)), "")
+        repository.addItem(.separator())
         item(repository, "Fetch…", #selector(WorkspaceWindowController.fetch(_:)), "f", [.command, .shift])
         alternate(repository, "Quick Fetch", #selector(WorkspaceWindowController.quickFetch(_:)), "f")
         item(repository, "Pull…", #selector(WorkspaceWindowController.pull(_:)), "l", [.command, .shift])
@@ -99,7 +111,9 @@ enum MainMenu {
         item(repository, "Cancel Remote Operation", #selector(WorkspaceWindowController.cancelActivity(_:)), ".")
         repository.addItem(.separator())
         item(repository, "Save Stash…", #selector(WorkspaceWindowController.saveStash(_:)), "h", [.command, .shift])
+        alternate(repository, "Quick Stash", #selector(WorkspaceWindowController.quickStash(_:)), "h")
         repository.addItem(.separator())
+        item(repository, "Checkout Branch…", #selector(WorkspaceWindowController.checkoutBranch(_:)), "b")
         item(repository, "New Branch…", #selector(WorkspaceWindowController.newBranch(_:)), "b", [.command, .shift])
         item(repository, "New Tag…", #selector(WorkspaceWindowController.newTag(_:)), "t", [.command, .shift])
         item(repository, "New Worktree…", #selector(WorkspaceWindowController.newWorktree(_:)), "")
@@ -110,7 +124,13 @@ enum MainMenu {
                 .representedObject = tool.rawValue
         }
         repository.addItem(.separator())
-        item(repository, "Reveal in Finder", #selector(WorkspaceWindowController.revealInFinder(_:)), "")
+        item(repository, "Show in Finder", #selector(WorkspaceWindowController.revealInFinder(_:)), "o", [.command, .control])
+        item(repository, "Open in Terminal", #selector(WorkspaceWindowController.openTerminal(_:)), "t", [.command, .control])
+        repository.addItem(.separator())
+        for tool in [RepositoryInspector.Tool.treemap, .statistics, .performance] {
+            let title = tool == .performance ? "Performance Benchmark" : tool.rawValue
+            item(repository, title + "…", #selector(WorkspaceWindowController.inspectRepository(_:)), "").representedObject = tool.rawValue
+        }
 
         let window = submenu(main, "Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

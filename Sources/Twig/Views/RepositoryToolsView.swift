@@ -18,6 +18,7 @@ struct RepositoryToolsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(tool.title).font(.title2.bold())
             Text(repo.directory.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .lineLimit(1).truncationMode(.middle).help(repo.directory.path)
             if tool == .settings {
                 Picker("Setting", selection: $input.setting) {
                     ForEach(RepositoryTool.Setting.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -66,8 +67,8 @@ struct RepositoryToolsView: View {
             }
         }
         .padding(20)
-        .frame(width: 560)
-        .frame(minHeight: 200)
+        // 仓库状态异步返回后才有操作控件，给它们留足高度，避免首帧的尺寸裁掉标题和底部按钮。
+        .frame(width: 560, height: 370)
         .task(id: input.setting) {
             if input.remote.isEmpty { input.remote = repo.remotes.first ?? "" }
             await reload()

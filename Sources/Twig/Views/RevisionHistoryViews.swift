@@ -127,11 +127,7 @@ struct RevisionComparisonSheet: View {
 struct RevisionDiff: View {
     let source: FileDiffSource
     var body: some View {
-        VStack(spacing: 0) {
-            DiffHeader(file: source.file, directory: source.directory)
-            Divider()
-            DiffView(source: source, placeholder: "No text changes")
-        }
+        DiffView(source: source, toolbarFile: source.file, placeholder: "No text changes")
     }
 }
 

@@ -415,7 +415,10 @@ public enum BranchTree {
             entries += folder.leaves.map { name, ref in
                 (name, BranchNode(id: ref.fullName, name: name, ref: ref, isRemoteRoot: false, children: nil))
             }
-            entries.sort { compare($0.0, $1.0) }
+            entries.sort { lhs, rhs in
+                if (lhs.1.ref?.isHead == true) != (rhs.1.ref?.isHead == true) { return lhs.1.ref?.isHead == true }
+                return compare(lhs.0, rhs.0)
+            }
             nodes = entries.map(\.1)
             return nodes
         }

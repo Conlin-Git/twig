@@ -61,9 +61,15 @@ final class ListInteractionTests: OffscreenUITestCase {
         try await settle(window)
         let stash = try XCTUnwrap(repo.stashes.first)
         try click("stash:" + stash.sha, in: window)
-        XCTAssertEqual(repo.section, .stash(stash.sha))
+        XCTAssertEqual(repo.section, .commits)
+        XCTAssertEqual(repo.selectedCommitSHA, stash.sha)
         repo.section = .changes
         try await settle(window)
+        try click("stash:" + stash.sha, in: window)
+        XCTAssertEqual(repo.section, .commits)
+        XCTAssertEqual(repo.selectedCommitSHA, stash.sha)
+        repo.includeStashHistory = false
+        try await waitUntil { repo.commitPositions[stash.sha] == nil }
         try click("stash:" + stash.sha, in: window)
         XCTAssertEqual(repo.section, .stash(stash.sha))
     }

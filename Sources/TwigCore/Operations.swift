@@ -620,7 +620,31 @@ public enum IgnoreRule {
 
     /// 只追加新字节，保留已有编码、权限和其他进程写入的内容。
     public static func append(_ rule: String, toFile url: URL) throws {
-        guard !rule.isEmpty, !rule.utf8.contains(where: { $0 == 10 || $0 == 13 || $0 == 0 }) else {
+        try appendPatterns([rule], toFile: url)
+    }
+
+    public static func patterns(_ input: String) -> [String] {
+        input.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n").map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    /// 用临时工作树交给 Git 解释通配、目录与否定规则。预览只针对当前未跟踪的路径。
+    public static func preview(_ patterns: [String], untracked: [String]) async throws -> [String] {
+        guard !patterns.isEmpty, !untracked.isEmpty else { return [] }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("twig-ignore-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await Git.run(["init", "-q", "--template="], in: directory)
+        try Task.checkCancellation()
+        try appendPatterns(patterns, toFile: directory.appendingPathComponent(".gitignore"))
+        let matches = try await Git.run(["-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "-z", "--stdin"],
+                                        in: directory, input: untracked.joined(separator: "\0") + "\0",
+                                        readOnly: true, allowedStatus: [0, 1])
+        return matches.text.split(separator: "\0").map(String.init)
+    }
+
+    public static func appendPatterns(_ patterns: [String], toFile url: URL) throws {
+        guard !patterns.isEmpty, patterns.allSatisfy({ !$0.isEmpty && !$0.utf8.contains(where: { $0 == 10 || $0 == 13 || $0 == 0 }) }) else {
             throw NSError(domain: "Twig.Ignore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a single-line ignore pattern."])
         }
         let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0o666)
@@ -631,15 +655,25 @@ public enum IgnoreRule {
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { throw POSIXError(.EINVAL) }
         guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let data = try handle.readToEnd() ?? Data()
-        let bytes = Data(rule.utf8)
-        let exists = data.split(separator: 10).contains { line in
-            (line.last == 13 ? line.dropLast() : line[...]).elementsEqual(bytes)
+        if patterns.count == 1 {
+            let bytes = Data(patterns[0].utf8)
+            // 后面的反向规则可能已覆盖旧规则，此时再次追加才符合预览。
+            for line in data.split(separator: 10).reversed() {
+                let body = line.last == 13 ? line.dropLast() : line[...]
+                if body.isEmpty || body.first == 35 { continue }
+                if body.elementsEqual(bytes) { return }
+                if (body.first == 33) != (bytes.first == 33) { break }
+            }
         }
-        guard !exists else { return }
         let newline = data.lastIndex(of: 10).map { $0 > 0 && data[$0 - 1] == 13 } == true ? Data([13, 10]) : Data([10])
         var addition = !data.isEmpty && data.last != 10 ? newline : Data()
-        addition.append(bytes)
-        addition.append(newline)
+        // 多条模式按输入顺序作为整体追加，不能跳过用于覆盖前一条规则的重复模式。
+        for pattern in patterns {
+            addition.append(contentsOf: pattern.utf8)
+            addition.append(newline)
+        }
+        if data.suffix(addition.count) == addition,
+           data.count == addition.count || data[data.count - addition.count - 1] == 10 { return }
         try handle.write(contentsOf: addition)
     }
 

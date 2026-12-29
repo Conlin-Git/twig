@@ -57,6 +57,7 @@ struct DiffTextArea: NSViewRepresentable {
     let actions: DiffSelectionActions?
     /// 快速查看弹窗里在代码区按空格关闭弹窗（代码区获得焦点后空格不再冒泡给 SwiftUI）。
     let onSpace: (() -> Void)?
+    var syntax: DiffSyntax.Language? = nil
 
     func makeNSView(context: Context) -> DiffAreaView { DiffAreaView() }
     func updateNSView(_ view: DiffAreaView, context: Context) { view.update(self) }
@@ -69,12 +70,14 @@ final class DiffAreaView: NSView {
         let split, wrap, selectable: Bool
         let noteIndent: CGFloat
         let limitation: String?
+        let syntax: DiffSyntax.Language?
     }
 
     private(set) var panes: [CodePane] = []
     private var content: Content?
     private var config: DiffTextArea?
     private let overlay = HunkOverlay()
+    private let overview = DiffOverview()
     private var hunks: [Int] = []
     /// 每行对应的 diff 行；并排视图左右各一份，nil 为占位行。
     private var sources: [[DiffLine?]] = []
@@ -102,7 +105,7 @@ final class DiffAreaView: NSView {
         let title = config.staging?.title
         let indent = title.map { HunkOverlay.buttonWidth($0) + 8 } ?? 0
         let next = Content(lines: config.lines, split: config.split, wrap: config.wrap, selectable: config.staging != nil,
-                           noteIndent: config.split ? 0 : indent, limitation: config.limitation)
+                           noteIndent: config.split ? 0 : indent, limitation: config.limitation, syntax: config.syntax)
         if content != next { rebuild(next) }
         for pane in panes {
             pane.text.showsInvisibles = config.invisibles
@@ -124,9 +127,10 @@ final class DiffAreaView: NSView {
         if previous?.split != next.split || panes.isEmpty { makePanes(split: next.split) }
         var number = 0
         for line in next.lines { number = max(number, line.oldNumber ?? 0, line.newNumber ?? 0) }
-        let column = CGFloat(max(3, String(number).count)) * 6.5 + 8
+        let column = CGFloat(max(2, String(number).count)) * 6.5 + 7.5
         if next.split { fillSplit(next, column: column) } else { fillUnified(next, column: column) }
         hunks = headings.indices.filter { headings[$0]?.kind == .hunk }
+        overview.update(sources)
         needsLayout = true
     }
 
@@ -143,6 +147,7 @@ final class DiffAreaView: NSView {
             pane.text.setAccessibilityLabel(!split ? "Diff" : index == 0 ? "Before" : "After")
         }
         addSubview(overlay)
+        addSubview(overview)
     }
 
     private static func row(_ line: DiffLine, limitation: String? = nil) -> CodeRow {
@@ -197,6 +202,7 @@ final class DiffAreaView: NSView {
     }
 
     private func configure(_ pane: CodePane, lines: [DiffLine?]) {
+        pane.text.syntax = content?.syntax
         pane.text.tint = { DiffGutter.tint(lines[$0]) }
         pane.text.emphasis = { row in
             guard let line = lines[row], let range = line.sourceHighlight else { return nil }
@@ -266,6 +272,10 @@ final class DiffAreaView: NSView {
     private func layoutOverlay() {
         let top = panes.map { convert($0.visibleFrame, from: $0).minY }.max() ?? 0
         overlay.frame = NSRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+        overview.frame = NSRect(x: max(0, bounds.width - 9), y: top, width: 6, height: max(0, bounds.height - top - 10))
+        if let pane = panes.last {
+            overview.isHidden = pane.text.bounds.height <= pane.scroll.contentView.bounds.height + 1
+        }
         overlay.refresh()
     }
 
@@ -466,6 +476,36 @@ private struct HunkButton: View {
             .disabled(busy)
             .fixedSize()
             .accessibilityLabel(title + " " + heading)
+    }
+}
+
+/// 右侧滚动条上的增删标记。只在换内容时聚合相邻行，不参与滚轮与拖动命中。
+private final class DiffOverview: NSView {
+    private var spans: [(start: CGFloat, end: CGFloat, added: Bool)] = []
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(_ sources: [[DiffLine?]]) {
+        spans.removeAll(keepingCapacity: true)
+        for lines in sources where !lines.isEmpty {
+            var index = 0
+            while index < lines.count {
+                let start = index, kind = lines[index]?.kind
+                index += 1
+                guard kind == .added || kind == .removed else { continue }
+                while index < lines.count, lines[index]?.kind == kind { index += 1 }
+                let count = CGFloat(lines.count)
+                spans.append((CGFloat(start) / count, CGFloat(index) / count, kind == .added))
+            }
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for span in spans {
+            (span.added ? NSColor.systemGreen : NSColor.systemRed).withAlphaComponent(0.6).setFill()
+            NSRect(x: 0, y: span.start * bounds.height, width: bounds.width, height: max(2, (span.end - span.start) * bounds.height)).fill()
+        }
     }
 }
 

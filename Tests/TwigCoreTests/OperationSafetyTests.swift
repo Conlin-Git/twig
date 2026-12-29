@@ -203,7 +203,7 @@ final class OperationSafetyTests: OffscreenUITestCase {
             XCTAssertTrue(discard.hasDestructiveAction)
             XCTAssertNotEqual(discard.keyEquivalent, "\r")
             if characters == "\r" {
-                XCTAssertEqual((alert.defaultButtonCell as? NSButtonCell)?.title, "Cancel")
+                XCTAssertEqual(alert.defaultButtonCell?.title, "Cancel")
                 buttons(alert).first { $0.title == "Cancel" }?.performClick(nil)
             } else {
                 XCTAssertTrue(try XCTUnwrap(alert.contentView).performKeyEquivalent(with: key(characters, code: code, in: alert)))
@@ -258,10 +258,21 @@ final class OperationSafetyTests: OffscreenUITestCase {
         for (sheet, expected) in [(RepositoryModel.Sheet.newBranch(target), ""), (.renameBranch(topic), "topic"), (.newTag(target), ""),
                                   (.ignore("*.log"), "*.log"), (.remote(nil), "origin"), (.newWorktree(nil), "")] {
             repo.sheet = sheet
-            try await waitUntil(sheet.id) { (window.attachedSheet?.firstResponder as? NSTextView)?.isFieldEditor == true }
+            try await waitUntil(sheet.id) {
+                guard let editor = window.attachedSheet?.firstResponder as? NSTextView, editor.isEditable else { return false }
+                if case .ignore = sheet { return !editor.isFieldEditor }
+                return editor.isFieldEditor
+            }
             let editor = try XCTUnwrap(window.attachedSheet?.firstResponder as? NSTextView)
             try await waitUntil(sheet.id) { editor.string == expected }
             if case .renameBranch = sheet { XCTAssertEqual(editor.selectedRange().length, 5, "The old name is selected") }
+            if case .ignore = sheet {
+                editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+                editor.insertNewline(nil)
+                editor.insertText("*.tmp", replacementRange: editor.selectedRange())
+                XCTAssertEqual(editor.string, "*.log\n*.tmp")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".gitignore").path))
+            }
             repo.sheet = nil
             try await waitUntil { window.attachedSheet == nil }
         }

@@ -86,6 +86,9 @@ final class WorkspaceInteractionTests: XCTestCase {
 
         // The selected local branch is topic. A double-click on the remote branch
         // of the same short name must switch to its actual tracking branch.
+        XCTAssertFalse(repo.expandedNodes.contains("R:origin"))
+        repo.expandedNodes.insert("R:origin")
+        try await Task.sleep(for: .milliseconds(100))
         try click("refs/remotes/origin/topic", count: 2)
         try await waitForCheckout("tracked")
         try click("refs/heads/topic", count: 2)

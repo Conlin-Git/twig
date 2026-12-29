@@ -32,7 +32,7 @@ struct RecentCommitMessagesButton: View {
                 .help(message.body)
             }
         } label: {
-            Image(systemName: "clock.arrow.circlepath")
+            Image(systemName: "text.alignleft").foregroundStyle(.secondary)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel("Recent commit messages").help("Reuse a recent commit message")

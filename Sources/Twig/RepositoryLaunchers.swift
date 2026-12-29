@@ -87,8 +87,12 @@ extension WorkspaceWindowController {
                 AppDelegate.shared.open(OpenRequest(paths: [path], placement: .currentWindow), into: self)
             }
         }
-        for group in ["File", "View", "Repository"] {
-            for item in NSApp.mainMenu?.item(withTitle: group)?.submenu?.items ?? [] {
+        func collect(_ menu: NSMenu, group: String) {
+            for item in menu.items where !item.isHidden {
+                if let submenu = item.submenu {
+                    if item.title == "Commit Details" { collect(submenu, group: item.title) }
+                    continue
+                }
                 guard let action = item.action, action != #selector(showQuickLaunch(_:)), !item.isAlternate,
                       let target = NSApp.target(forAction: action, to: item.target, from: item),
                       (target as? NSMenuItemValidation)?.validateMenuItem(item) != false else { continue }
@@ -96,6 +100,9 @@ extension WorkspaceWindowController {
                     NSApp.sendAction(action, to: target, from: item)
                 })
             }
+        }
+        for group in ["File", "View", "Repository"] {
+            if let menu = NSApp.mainMenu?.item(withTitle: group)?.submenu { collect(menu, group: group) }
         }
         let panel = NSPanel(contentRect: .init(x: 0, y: 0, width: 470, height: 340), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Quick Launch"
@@ -120,12 +127,18 @@ private struct LaunchPicker: View {
         VStack(alignment: .leading) {
             TextField("Search repositories and commands", text: $query)
                 .focused($focused).onSubmit { run() }
-            List(results, selection: $selected) { choice in
-                HStack {
-                    Text(choice.name)
-                    Spacer()
-                    Text(choice.detail).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                }.tag(choice.id).contentShape(Rectangle()).onTapGesture(count: 2) { finish(choice) }
+                .onKeyPress(.downArrow) { move(1); return .handled }
+                .onKeyPress(.upArrow) { move(-1); return .handled }
+                .onChange(of: query, initial: true) { _, _ in selected = results.first?.id }
+            ScrollViewReader { proxy in
+                List(results, selection: $selected) { choice in
+                    HStack {
+                        Text(choice.name)
+                        Spacer()
+                        Text(choice.detail).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                    }.tag(choice.id).id(choice.id).contentShape(Rectangle()).onTapGesture(count: 2) { finish(choice) }
+                }
+                .onChange(of: selected) { _, row in if let row { proxy.scrollTo(row) } }
             }
             HStack {
                 Spacer()
@@ -135,4 +148,10 @@ private struct LaunchPicker: View {
         }.padding().onAppear { focused = true }
     }
     private func run() { if let choice = results.first(where: { $0.id == selected }) ?? results.first { finish(choice) } }
+    private func move(_ offset: Int) {
+        let rows = results
+        guard !rows.isEmpty else { return }
+        let index = rows.firstIndex { $0.id == selected } ?? 0
+        selected = rows[min(rows.count - 1, max(0, index + offset))].id
+    }
 }
