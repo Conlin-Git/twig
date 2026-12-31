@@ -982,6 +982,13 @@ final class RepositoryModel: ObservableObject, Identifiable {
             return
         }
         let source = FileDiffSource(file, scope: .changes, in: directory)
+        if source.prefersImagePreview {
+            // 图片直接读两端内容，避免先把二进制文件做文本 diff。SVG 源码按需加载。
+            changeDiffSource = source
+            changeDiffVersion &+= 1
+            changeDiff = []
+            return
+        }
         if changeDiffSource != source {
             changeDiffSource = nil
             if !changeDiff.isEmpty { changeDiff = [] }

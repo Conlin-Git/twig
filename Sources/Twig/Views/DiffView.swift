@@ -119,14 +119,16 @@ struct DiffView: View {
         let attempt: Int
     }
     @State private var attempt = 0
+    @State private var showSource = false
     @State private var filtered: (request: Request, lines: [DiffLine], error: String?)?
 
     private var options: DiffDisplayOptions { DiffDisplayOptions(ignoreWhitespace: ignoreWhitespace, context: context >= 0 ? context : nil, entireFile: entireFile) }
     private var request: Request? {
-        guard let source, initialLines == nil || options != DiffDisplayOptions() else { return nil }
+        guard let source, !isImage, source.prefersImagePreview || initialLines == nil || options != DiffDisplayOptions() else { return nil }
         return Request(source: source, options: options, baseline: initialLines, version: contentVersion, attempt: attempt)
     }
     private var lines: [DiffLine] {
+        if isImage { return [] }
         guard let request else { return initialLines ?? [] }
         return filtered?.request == request ? filtered?.lines ?? [] : []
     }
@@ -166,10 +168,13 @@ struct DiffView: View {
                     tool("Side by side diff", "rectangle.split.2x1", active: split || forceSplit) { split.toggle() }
                         .disabled(forceSplit)
                     }
+                    if let source, ImageComparison.isSVG(source.file.path) || source.file.oldPath.map(ImageComparison.isSVG) == true {
+                        ImageSourceToggle(showSource: $showSource)
+                    }
                 }
             .padding(.horizontal, 4).frame(height: 20)
             Divider()
-            if !selectedLines.isEmpty, let source {
+            if !isImage, !selectedLines.isEmpty, let source {
                 HStack(spacing: 8) {
                     Text("\(selectedLines.count) selected").foregroundStyle(.secondary)
                     if let transferHunk {
@@ -207,7 +212,9 @@ struct DiffView: View {
                 .padding(.vertical, 4)
                 Divider()
             }
-            if let request, filtered?.request != request {
+            if let source, isImage {
+                ImageDiffView(source: source).id(contentVersion)
+            } else if let request, filtered?.request != request {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let message = request == nil ? initialError : filtered?.error {
                 VStack(spacing: 8) {
@@ -218,14 +225,13 @@ struct DiffView: View {
                     }
                 }
                 .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let source, isImage {
-                ImageDiffView(source: source).id(contentVersion)
             } else if source != nil, lines.isEmpty {
                 Text(options == DiffDisplayOptions() ? "No text changes" : "No diff with these options").foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else { content }
         }
         .sheet(item: $historyRequest) { SelectedLineHistorySheet(request: $0) }
+        .onChange(of: source) { _, _ in showSource = false; selectedLines.removeAll() }
         .onChange(of: lines) { _, _ in selectedLines.removeAll() }
         .onChange(of: options) { _, _ in selectedLines.removeAll() }
         .task(id: request) {
@@ -323,9 +329,7 @@ struct DiffView: View {
     }
 
     private var isImage: Bool {
-        guard let source, ImageComparison.supports(source.file.path) else { return false }
-        return (lines.count == 1 && lines.first?.kind == .meta && lines.first?.text == "Binary file")
-            || (lines.isEmpty && source.file.kind == .renamed)
+        !showSource && source?.prefersImagePreview == true
     }
 
     private var patchable: Bool {

@@ -27,7 +27,7 @@ struct CommitTreeView: View {
             // ZStack 让分栏子视图身份保持不变，切换文件时不重建 HSplitView 的分栏项。
             ZStack {
                 if let selected, selected.file.kind != .tree {
-                    CommitFileView(file: selected.file, directory: repo.directory).id(selected.file.object)
+                    CommitFileView(file: selected.file, directory: repo.directory).id(selected.id)
                 } else {
                     Text("Select a file").foregroundStyle(.secondary)
                 }
@@ -119,7 +119,13 @@ struct CommitFileView: View {
     let file: CommitFile
     let directory: URL
     @State private var loaded: (body: CommitFile.Contents, size: Int?)?
+    @State private var image: ImageComparison.Frame?
+    @State private var showSource = false
     @State private var error: String?
+
+    private var showPreview: Bool {
+        file.kind == .blob && ImageComparison.supports(file.name) && !showSource
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,11 +133,15 @@ struct CommitFileView: View {
                 Text(file.name).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
                 if let size = loaded?.size { Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)).foregroundStyle(.secondary) }
+                if file.kind == .blob, ImageComparison.isSVG(file.name) {
+                    ImageSourceToggle(showSource: $showSource)
+                }
             }
             .controlSize(.small).font(.caption).padding(6)
             Divider()
             Group {
                 if let error { Text(error).textSelection(.enabled) }
+                else if let image { ImagePreviewPane(side: .image(image), title: nil) }
                 else if let loaded {
                     switch loaded.body {
                     case .text(let text): CommitFileText(text: text)
@@ -143,12 +153,18 @@ struct CommitFileView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task(id: file.object) {
+        .task(id: showPreview) {
             loaded = nil
+            image = nil
             error = nil
             do {
-                let value = try await file.contents(in: directory)
-                if !Task.isCancelled { loaded = value }
+                if showPreview {
+                    let frame = try await ImageComparison.loadBlob(file.object, path: file.name, in: directory)
+                    if !Task.isCancelled { image = frame }
+                } else {
+                    let value = try await file.contents(in: directory)
+                    if !Task.isCancelled { loaded = value }
+                }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
